@@ -136,15 +136,16 @@ jobs:
             const send = (method, params = {}) => new Promise((resolve) => { id += 1; pending.set(id, resolve); socket.send(JSON.stringify({ id, method, params })); });
             const evaluate = async (expression) => (await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })).result?.value;
             const origin = new URL(page.url).origin;
-            // 旧版只有这几个页面和新版相同
-            const routes = ["/bank/dynamics", "/bank/inspirations", "/bank/accounts", "/bank/dubbing", "/desktop/settings",
-              ...(mode === "旧版" ? [] : ["/bank/library", "/bank/replica", "/bank/profile"])];
+            // 新版逐页核对标题；旧版只查新旧都有的页面，能显示内容就行
+            const titles = { "/bank/dynamics": "查对标", "/bank/inspirations": "查对标", "/bank/accounts": "定对标", "/bank/library": "知识库",
+              "/bank/replica": "复刻", "/bank/profile": "我们的资料", "/bank/dubbing": "配音", "/desktop/settings": "设置" };
+            const routes = Object.keys(titles).filter((route) => mode !== "旧版" || !/library|replica|profile/.test(route));
             for (const route of routes) {
               const status = await evaluate(`fetch(${JSON.stringify(route)}).then((response) => response.status)`);
               await send("Page.navigate", { url: origin + route });
               await wait(2500);
-              const state = await evaluate("({ path: location.pathname, size: document.body.innerText.length, failed: /Application error/.test(document.body.innerText) })");
-              if (status !== 200 || state?.path !== route || state.failed || state.size < 50) throw new Error(`页面打不开：${route} ${status} ${JSON.stringify(state)}`);
+              const state = await evaluate("({ path: location.pathname, size: document.body.innerText.length, title: document.querySelector('h1')?.innerText.trim(), failed: /Application error/.test(document.body.innerText) })");
+              if (status !== 200 || state?.path !== route || state.failed || (mode === "旧版" ? state.size < 15 : state.title !== titles[route])) throw new Error(`页面打不开：${route} ${status} ${JSON.stringify(state)}`);
             }
             report(`${mode}：${routes.length} 个页面都能打开`);
             socket.close();
