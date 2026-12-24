@@ -203,7 +203,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $target = "$env:RUNNER_TEMP\DirectorDeskApp"
           $file = (Get-ChildItem $env:PREVIOUS_TAG -Filter '*-win-x64.exe').FullName
-          $process = Start-Process $file -ArgumentList '/S', "/D=$target" -Wait -PassThru
+          $process = Start-Process $file -ArgumentList '/S', "/D=$target" -PassThru
+          $null = $process.Handle
+          if (-not $process.WaitForExit(180000)) {
+            Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath) $($_.CommandLine)" -match 'DirectorDesk|Un_|nsis|nsv|old-uninstaller' } | ForEach-Object { "$($_.ProcessId) 父$($_.ParentProcessId) $($_.Name) $($_.CommandLine)" }
+            Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { "窗口 $($_.Id) $($_.ProcessName) $($_.MainWindowTitle)" }
+            "安装目录文件数 $(@(Get-ChildItem $target -Recurse -File -ErrorAction SilentlyContinue).Count)"
+            throw "旧版安装三分钟没结束"
+          }
           if ($process.ExitCode -ne 0) { throw "旧版安装失败：$($process.ExitCode)" }
           node check.mjs 旧版 $target
           if ($LASTEXITCODE -ne 0) { throw '旧版检查没通过' }
@@ -213,7 +220,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $target = "$env:RUNNER_TEMP\DirectorDeskApp"
           $file = (Get-ChildItem $env:TAG -Filter '*-win-x64.exe').FullName
-          $process = Start-Process $file -ArgumentList '/S', "/D=$target" -Wait -PassThru
+          $process = Start-Process $file -ArgumentList '/S', "/D=$target" -PassThru
+          $null = $process.Handle
+          if (-not $process.WaitForExit(180000)) {
+            Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath) $($_.CommandLine)" -match 'DirectorDesk|Un_|nsis|nsv|old-uninstaller' } | ForEach-Object { "$($_.ProcessId) 父$($_.ParentProcessId) $($_.Name) $($_.CommandLine)" }
+            Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { "窗口 $($_.Id) $($_.ProcessName) $($_.MainWindowTitle)" }
+            "安装目录文件数 $(@(Get-ChildItem $target -Recurse -File -ErrorAction SilentlyContinue).Count)"
+            throw "新版安装三分钟没结束"
+          }
           if ($process.ExitCode -ne 0) { throw "新版安装失败：$($process.ExitCode)" }
           "- 安装成功" >> $env:GITHUB_STEP_SUMMARY
           node check.mjs 新版 $target
