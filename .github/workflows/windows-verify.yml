@@ -243,6 +243,26 @@ jobs:
           node check.mjs 新版 $target
           if ($LASTEXITCODE -ne 0) { throw '新版检查没通过' }
 
+      - name: 同版本再装一遍，再卸载
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 覆盖安装跑的是已装那一版自带的卸载程序；它坏了，用户以后就升不了级
+          $target = "$env:RUNNER_TEMP\DirectorDeskApp"
+          $file = (Get-ChildItem $env:TAG -Filter '*-win-x64.exe').FullName
+          $process = Start-Process $file -ArgumentList '/S', "/D=$target" -PassThru
+          $null = $process.Handle
+          if (-not $process.WaitForExit(180000)) { throw '再装一遍三分钟没结束：已装版本的卸载程序有问题' }
+          if ($process.ExitCode -ne 0) { throw "再装一遍失败：$($process.ExitCode)" }
+          "- 同版本覆盖安装成功，以后能升级" >> $env:GITHUB_STEP_SUMMARY
+          $uninstaller = (Get-ChildItem $target -Filter 'Uninstall*.exe').FullName
+          $process = Start-Process $uninstaller -ArgumentList '/S', "_?=$target" -PassThru
+          $null = $process.Handle
+          if (-not $process.WaitForExit(120000)) { throw '卸载两分钟没结束' }
+          $left = @(Get-ChildItem $target -Recurse -File -ErrorAction SilentlyContinue | Where-Object FullName -ne $uninstaller).Count
+          if ($process.ExitCode -ne 0 -or $left -ne 0) { throw "卸载不干净：退出 $($process.ExitCode)，剩 $left 个文件" }
+          "- 卸载干净" >> $env:GITHUB_STEP_SUMMARY
+          "同版本覆盖安装和卸载都正常"
+
   publish:
     name: 放出验证过的草稿
     needs: verify
