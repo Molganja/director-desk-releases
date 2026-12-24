@@ -55,7 +55,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:MANIFEST_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw '清单 SHA-256 格式不对' }
-          foreach ($tag in @($env:TAG, $env:PREVIOUS_TAG) | Where-Object { $_ }) {
+          foreach ($tag in @($env:TAG, $env:PREVIOUS_TAG) | Where-Object { $_ } | Select-Object -Unique) {
             if ($tag -notmatch '^v\d+\.\d+\.\d+(-[a-z]+\.\d+)?$') { throw "发布名不对：$tag" }
             New-Item -ItemType Directory -Force $tag | Out-Null
             $ids = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == `"$tag`") | .id")
@@ -208,6 +208,11 @@ jobs:
           if (-not $process.WaitForExit(180000)) {
             Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath) $($_.CommandLine)" -match 'DirectorDesk|Un_|nsis|nsv|old-uninstaller' } | ForEach-Object { "$($_.ProcessId) 父$($_.ParentProcessId) $($_.Name) $($_.CommandLine)" }
             Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { "窗口 $($_.Id) $($_.ProcessName) $($_.MainWindowTitle)" }
+            Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+            $process.Refresh()
+            if ($process.MainWindowHandle -ne 0) {
+              [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle).FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { "窗口文字 $($_.Current.Name)" }
+            }
             "安装目录文件数 $(@(Get-ChildItem $target -Recurse -File -ErrorAction SilentlyContinue).Count)"
             throw "旧版安装三分钟没结束"
           }
@@ -225,6 +230,11 @@ jobs:
           if (-not $process.WaitForExit(180000)) {
             Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath) $($_.CommandLine)" -match 'DirectorDesk|Un_|nsis|nsv|old-uninstaller' } | ForEach-Object { "$($_.ProcessId) 父$($_.ParentProcessId) $($_.Name) $($_.CommandLine)" }
             Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { "窗口 $($_.Id) $($_.ProcessName) $($_.MainWindowTitle)" }
+            Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+            $process.Refresh()
+            if ($process.MainWindowHandle -ne 0) {
+              [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle).FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { "窗口文字 $($_.Current.Name)" }
+            }
             "安装目录文件数 $(@(Get-ChildItem $target -Recurse -File -ErrorAction SilentlyContinue).Count)"
             throw "新版安装三分钟没结束"
           }
