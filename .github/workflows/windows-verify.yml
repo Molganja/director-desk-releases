@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 要验证的草稿，例如 v1.0.2-private.20
+        description: 要验证的草稿，例如 v1.0.2-private.22
         required: true
         type: string
       manifest_sha256:
@@ -19,7 +19,7 @@ on:
         required: false
         type: string
       confirmation:
-        description: 留空只验证；填 PUBLISH 加发布名（例如 PUBLISH v1.0.2-private.20），验证通过后放出
+        description: 留空只验证；填 PUBLISH 加发布名（例如 PUBLISH v1.0.2-private.22），验证通过后放出
         required: false
         type: string
 
@@ -118,6 +118,10 @@ jobs:
           const report = (text) => { console.log(text); fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${text}\n`); };
           const exe = fs.readdirSync(installDir).find((name) => name.endsWith(".exe") && !/^uninstall/i.test(name));
 
+          // 程序目录跑完必须原样：文件不增不减，大小不变
+          const listFiles = () => fs.readdirSync(resources, { recursive: true, withFileTypes: true }).filter((item) => item.isFile())
+            .map((item) => { const file = path.join(item.parentPath, item.name); return `${path.relative(resources, file)} ${fs.statSync(file).size}`; });
+          const installed = new Set(listFiles());
           fs.rmSync(log, { force: true });
           const app = spawn(path.join(installDir, exe), ["--remote-debugging-port=9333"], { stdio: "ignore" });
           try {
@@ -148,6 +152,13 @@ jobs:
               if (status !== 200 || state?.path !== route || state.failed || (mode === "旧版" ? state.size < 15 : state.title !== titles[route])) throw new Error(`页面打不开：${route} ${status} ${JSON.stringify(state)}`);
             }
             report(`${mode}：${routes.length} 个页面都能打开`);
+            if (mode !== "旧版") {
+              for (const route of ["/", "/favicon.ico", "/icon.svg", "/no-such-page"]) await evaluate(`fetch(${JSON.stringify(route)}).then((response) => response.status)`);
+              await wait(1500);
+              const changed = listFiles().filter((item) => !installed.has(item));
+              if (changed.length) throw new Error(`运行时改动了程序目录：${changed.slice(0, 3).join("、")}`);
+              report(`${mode}：运行后程序目录没有变化`);
+            }
             socket.close();
           } finally {
             spawnSync("taskkill", ["/PID", String(app.pid), "/T", "/F"]);
