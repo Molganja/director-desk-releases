@@ -138,6 +138,35 @@ jobs:
             }
             return null;
           };
+          if (mode === "权限") {
+            const temp = process.env.RUNNER_TEMP;
+            // 用装好的程序里那份代码收紧权限：两千个小文件加一个库，收完要还能读写
+            const archive = fs.readFileSync(path.join(resources, "app.asar"));
+            const headerSize = archive.readUInt32LE(4);
+            const entry = JSON.parse(archive.subarray(16, 16 + archive.readUInt32LE(12)).toString("utf8")).files["private-data-permissions.js"];
+            const module = path.join(temp, "private-data-permissions.cjs");
+            const from = 8 + headerSize + Number(entry.offset);
+            fs.writeFileSync(module, archive.subarray(from, from + entry.size));
+            const tree = path.join(temp, "权限测试");
+            const took = run(node, ["-e", `
+              const fs = require("node:fs"), path = require("node:path"), { DatabaseSync } = require("node:sqlite");
+              const [module, tree] = process.argv.slice(1);
+              const files = Array.from({ length: 2000 }, (_, index) => path.join(tree, "uploads", String(index % 20), "文件" + index + ".txt"));
+              for (const file of files) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, "a"); }
+              const open = () => new DatabaseSync(path.join(tree, "jixiao.db"));
+              let db = open(); db.exec("CREATE TABLE t (a); INSERT INTO t VALUES (1)"); db.close();
+              const start = Date.now(); require(module).hardenWindowsDataTree(tree); const took = Date.now() - start;
+              for (const file of files) { fs.appendFileSync(file, "b"); if (fs.readFileSync(file, "utf8") !== "ab") throw new Error("读写不对"); }
+              db = open(); db.exec("INSERT INTO t VALUES (2)"); if (db.prepare("SELECT COUNT(*) c FROM t").get().c !== 2) throw new Error("库不对"); db.close();
+              fs.mkdirSync(path.join(tree, "新文件夹")); fs.writeFileSync(path.join(tree, "新文件夹", "新.txt"), "c"); fs.readFileSync(path.join(tree, "新文件夹", "新.txt"));
+              console.log(took);
+            `, module, tree]).trim();
+            const rules = run(path.join(process.env.SystemRoot, "System32", "icacls.exe"), [path.join(tree, "uploads", "0", "文件0.txt")]);
+            console.log(rules);
+            if (/Everyone|BUILTIN\\Users|Authenticated Users/i.test(rules)) throw new Error("收紧后别的用户还能读");
+            report(`权限收紧后照常读写，2000 个文件用了 ${took} 毫秒`);
+            process.exit(0);
+          }
           const exe = fs.readdirSync(installDir).find((name) => name.endsWith(".exe") && !/^uninstall/i.test(name));
 
           // 程序目录跑完必须原样：文件不增不减，大小不变
@@ -228,32 +257,6 @@ jobs:
             const seconds = Number(run(path.join(resources, "runtime", "ffmpeg", "ffprobe.exe"), ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", joined]));
             if (!(seconds > 2.3 && seconds < 2.8)) throw new Error(`拼出来的音频时长不对：${seconds}`);
             report("自带 ffmpeg 能按配音的做法拼接");
-
-            // 用装好的程序里那份代码收紧权限：两千个小文件加一个库，收完要还能读写
-            const archive = fs.readFileSync(path.join(resources, "app.asar"));
-            const headerSize = archive.readUInt32LE(4);
-            const entry = JSON.parse(archive.subarray(16, 16 + archive.readUInt32LE(12)).toString("utf8")).files["private-data-permissions.js"];
-            const module = path.join(temp, "private-data-permissions.cjs");
-            const from = 8 + headerSize + Number(entry.offset);
-            fs.writeFileSync(module, archive.subarray(from, from + entry.size));
-            const tree = path.join(temp, "权限测试");
-            const took = run(node, ["-e", `
-              const fs = require("node:fs"), path = require("node:path"), { DatabaseSync } = require("node:sqlite");
-              const [module, tree] = process.argv.slice(1);
-              const files = Array.from({ length: 2000 }, (_, index) => path.join(tree, "uploads", String(index % 20), "文件" + index + ".txt"));
-              for (const file of files) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, "a"); }
-              const open = () => new DatabaseSync(path.join(tree, "jixiao.db"));
-              let db = open(); db.exec("CREATE TABLE t (a); INSERT INTO t VALUES (1)"); db.close();
-              const start = Date.now(); require(module).hardenWindowsDataTree(tree); const took = Date.now() - start;
-              for (const file of files) { fs.appendFileSync(file, "b"); if (fs.readFileSync(file, "utf8") !== "ab") throw new Error("读写不对"); }
-              db = open(); db.exec("INSERT INTO t VALUES (2)"); if (db.prepare("SELECT COUNT(*) c FROM t").get().c !== 2) throw new Error("库不对"); db.close();
-              fs.mkdirSync(path.join(tree, "新文件夹")); fs.writeFileSync(path.join(tree, "新文件夹", "新.txt"), "c"); fs.readFileSync(path.join(tree, "新文件夹", "新.txt"));
-              console.log(took);
-            `, module, tree]).trim();
-            const rules = run(path.join(process.env.SystemRoot, "System32", "icacls.exe"), [path.join(tree, "uploads", "0", "文件0.txt")]);
-            console.log(rules);
-            if (/Everyone|BUILTIN\\Users|Authenticated Users/i.test(rules)) throw new Error("收紧后别的用户还能读");
-            report(`权限收紧后照常读写，2000 个文件用了 ${took} 毫秒`);
           }
 
           if (mode === "旧版") {
@@ -300,6 +303,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '旧版检查没通过' }
 
       - name: 安装并检查新版
+        id: install
         run: |
           $ErrorActionPreference = 'Stop'
           $target = "$env:RUNNER_TEMP\DirectorDeskApp"
@@ -322,7 +326,13 @@ jobs:
           node check.mjs 新版 $target
           if ($LASTEXITCODE -ne 0) { throw '新版检查没通过' }
 
+      - name: 收紧数据文件夹权限后还能读写
+        run: |
+          node check.mjs 权限 "$env:RUNNER_TEMP\DirectorDeskApp"
+          if ($LASTEXITCODE -ne 0) { throw '权限检查没通过' }
+
       - name: 同版本再装一遍，再卸载
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           $ErrorActionPreference = 'Stop'
           # 覆盖安装跑的是已装那一版自带的卸载程序；它坏了，用户以后就升不了级
