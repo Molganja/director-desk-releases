@@ -261,7 +261,7 @@ jobs:
               if (failedNotice) throw new Error(failedNotice);
               if (notices < 0) report(`${mode}：通知没报错，但这台机器读不到系统通知库，弹没弹看截图`);
               else if (!notices) throw new Error("窗口最小化时来了新爆款，系统里没有通知");
-              else report(`${mode}：窗口最小化时来了新爆款，系统通知已弹`);
+              else report(`${mode}：窗口最小化时来了新爆款，系统已收到通知`);
               windowState(9);
               await wait(1500);
 
