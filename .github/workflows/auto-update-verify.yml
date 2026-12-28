@@ -156,16 +156,17 @@ jobs:
           ]);
           let status = {};
           for (let turn = 0; turn < 8 && status?.available_version !== target; turn += 1) {
-            await evaluate("window.directorDeskUpdates.check().then(JSON.stringify)");
+            await evaluate("window.directorDeskUpdates.check()");
             await wait(4000);
-            status = JSON.parse(await evaluate("window.directorDeskUpdates.getStatus().then(JSON.stringify)"));
+            status = await evaluate("window.directorDeskUpdates.getStatus()");
+            if (typeof status === "string") status = status.startsWith("{") ? JSON.parse(status) : { message: status };
           }
           if (status.available_version !== target) throw new Error(`没查到 ${target}：${JSON.stringify(status).slice(0, 300)}`);
           report(`${from} 查到新版 ${target}`);
           const before = starts();
           const began = Date.now();
           // 点下去软件会自己退出，不等它回话
-          void evaluate("window.directorDeskUpdates.install().then(JSON.stringify)").then((answer) => console.log(`点更新的回答：${answer}`)).catch(() => {});
+          void evaluate("window.directorDeskUpdates.install()").then((answer) => console.log(`点更新的回答：${JSON.stringify(answer)?.slice(0, 200)}`)).catch(() => {});
           let last = "";
           let installing = 0;
           for (;;) {
