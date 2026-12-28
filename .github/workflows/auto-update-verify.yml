@@ -52,21 +52,37 @@ jobs:
       - name: 首次信任并安装旧版（Windows）
         if: inputs.machine == 'windows-2025'
         shell: pwsh
+        env:
+          ROOT_CERTIFICATE: >-
+            MIIF1zCCA7+gAwIBAgIJANWJcsI7C9R+MA0GCSqGSIb3DQEBCwUAMHcxCzAJBgNVBAYTAkNOMRUwEwYDVQQKDAxEaXJlY3RvckRl
+            c2sxJTAjBgNVBAsMHFByaXZhdGUgRGV2aWNlcyBPZmZsaW5lIFJvb3QxKjAoBgNVBAMMIURpcmVjdG9yRGVzayBQcml2YXRlIFJv
+            b3QgQ0EgMjAyNjAeFw0yNjA4MjQxNDQ5NThaFw0zNjA4MjExNDQ5NThaMHcxCzAJBgNVBAYTAkNOMRUwEwYDVQQKDAxEaXJlY3Rv
+            ckRlc2sxJTAjBgNVBAsMHFByaXZhdGUgRGV2aWNlcyBPZmZsaW5lIFJvb3QxKjAoBgNVBAMMIURpcmVjdG9yRGVzayBQcml2YXRl
+            IFJvb3QgQ0EgMjAyNjCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAMI6NilESZ5rkE5jPbm04eOZz8855R8z4F8LqoMl
+            CS/Sv9ebCGqK0b4lcjwaJJ4fsIYUGsQB4ieA+OzQqgDEYloeXE3RdRZi0wmcVOzQInBQ9Yu445sKP+ArS6G1Vvyy5fuK09WQlXp9
+            SPM82Ob1m5lxR0u3DRUyRGHXyhFiWnwQ7Y5DT/YhrwikZLS87k0zIdVdjVhksher8y0p5jsLdK6TouEWkWqTJdA2NLMDGiAVx6lK
+            U3rr4qHWoj6+/TpQ4Mw30p8G4wm5+iq7OoCj8aH5ohmwyrgWcM+Ke0W8ToEAAqZ9Yw/SHoAxq9dk3UYxWl2NZ1VAuBEPX/CMENR0
+            /H64Ipu6QVpJoBKHfwjy0f4BCiXU8yTViWPm82XfWKRrEP11Fvi6V/d7027QsmbiL3DzteyREMLI67mD2JSL5qBqX85m60RZNNbs
+            GeRHuj3bhGbnS4DUk6COy6QSAgGqnO3NwBW/1eIYCtdJuUSsqngqHFV6adoMmKqYJhqwaiVzk7gJ9gwKEhRyUe8aXojj+s7DBZz7
+            Jby6XXB/UpedTWX0gBIZOVlQvrU541rUrwOkJVHY/pBEICDJ/749nvDBw1fSxz6401JAK7g5uDzMICm+1FbrZR8bC/0Z0Iqn4M/q
+            9qtpVs6Mh/DTES5ZlkIlg0iVgFBjdurJHsrzIaIs1SSbAgMBAAGjZjBkMBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQD
+            AgEGMB0GA1UdDgQWBBT9Y2t5oNnZGJvbNkHH5cm6gfhYEDAfBgNVHSMEGDAWgBT9Y2t5oNnZGJvbNkHH5cm6gfhYEDANBgkqhkiG
+            9w0BAQsFAAOCAgEAoDsHw7UfAiIJur3p4svsa9WJxPf3U1rYyvlHHiGtStv7iKDuaOqVza7v/RtIBf2UTfohLFnlvOKS8mcVQgxT
+            WBevrQWjkoSYNJAk6sZFbtLBAwRfG5roenSIUQvYWb9koFl8OiaclkOqXnC36sPX/MM0QLssPRuz8kNcLjFTOPaTdkqiBtXtb4fp
+            rOIde1zb7zJN0QQOpdzrwTG7+vc/Y/uaIwQnQENVFQex9NSfBtby6IeJxPpenJNg7JG0i8Wn+12+58Eoc/Jwke4rF6yFQs0z1R57
+            S+KUdx2yTxKNvLRYHwNAvjmN+Olfqv3j7b5wiXXw2rMsmoC598In41h10Sn5l8aGTNBsoseXOPSWCMuPvldU6t/PGSSeI23Egmg+
+            8VN0Hplvi/XZxBji7LqumavA2WRsaA/bT9UrJs3m4xnExwwrMY9swdkWrTFaJI5j8oMDWlplq034g4MIxAyO57nV5+59k6ou6tB0
+            cnR0rIhR+cMovfbpgGSRoGQcEhg4er8Ss0ZuqzFAyZArCjCDM8v1Fpg1zlN76PTYd7om8v2LLv8xwMGfs/qGVbLPBi8ANVMPB9XR
+            jcNpUFoPoQbT8SBzhOEIpgXkwWJHBkuJSE0w3w0XbqcMfjNzngtvLAFVgQjv/VjyL94/6n4j27mDUsqN5q9DvtG5ApWdumdhhvk=
         run: |
           $ErrorActionPreference = 'Stop'
-          $sha = [System.Security.Cryptography.HashAlgorithmName]::SHA256
-          $signed = [System.Security.Cryptography.Pkcs.SignedCms]::new()
-          $bytes = [IO.File]::ReadAllBytes("$PWD\old.exe")
-          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
-          $directory = $pe + 24 + $(if ([BitConverter]::ToUInt16($bytes, $pe + 24) -eq 0x20b) { 112 } else { 96 }) + 32
-          $offset = [BitConverter]::ToInt32($bytes, $directory)
-          $length = [BitConverter]::ToInt32($bytes, $offset)
-          $signed.Decode($bytes[($offset + 8)..($offset + $length - 1)])
-          $root = @($signed.Certificates | Where-Object { $_.GetCertHashString($sha).ToLower() -eq $env:ROOT_SHA256 })
-          if ($root.Count -ne 1) { throw '签名里没有带固定的根证书' }
+          # 公开的根证书，和发给使用者的“首次信任”文件是同一份；旧版安装包的签名里没带它
+          [IO.File]::WriteAllBytes("$PWD\root.cer", [Convert]::FromBase64String($env:ROOT_CERTIFICATE -replace '\s', ''))
+          if ((Get-FileHash root.cer -Algorithm SHA256).Hash.ToLower() -ne $env:ROOT_SHA256) { throw 'root certificate mismatch' }
+          $root = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new("$PWD\root.cer")
           foreach ($name in 'Root', 'TrustedPublisher') {
             $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($name, 'LocalMachine')
-            $store.Open('ReadWrite'); $store.Add($(if ($name -eq 'Root') { $root[0] } else { (Get-AuthenticodeSignature old.exe).SignerCertificate })); $store.Close()
+            $store.Open('ReadWrite'); $store.Add($(if ($name -eq 'Root') { $root } else { (Get-AuthenticodeSignature old.exe).SignerCertificate })); $store.Close()
           }
           tzutil /s "China Standard Time"
           $process = Start-Process "$PWD\old.exe" -ArgumentList '/S' -PassThru
