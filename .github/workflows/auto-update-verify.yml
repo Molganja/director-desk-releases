@@ -151,9 +151,13 @@ jobs:
           const pending = new Map();
           socket.onmessage = (event) => { const message = JSON.parse(event.data); pending.get(message.id)?.(message.result ?? message); };
           const evaluate = (expression) => Promise.race([
-            new Promise((resolve) => { id += 1; pending.set(id, (result) => resolve(result?.result?.value)); socket.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } })); }),
+            new Promise((resolve) => { id += 1; pending.set(id, (result) => { if (result?.exceptionDetails) console.log(`页面报错：${(result.exceptionDetails.exception?.description || result.exceptionDetails.text).slice(0, 200)}`); resolve(result?.exceptionDetails ? undefined : result?.result?.value); }); socket.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } })); }),
             wait(60_000).then(() => "没有回答"),
           ]);
+          // 主进程只认设置页发起的更新，和人的操作一样：先进设置页
+          await evaluate("location.assign('/desktop/settings')");
+          await wait(6000);
+          if (await evaluate("location.pathname") !== "/desktop/settings") throw new Error("没进到设置页");
           let status = {};
           for (let turn = 0; turn < 8 && status?.available_version !== target; turn += 1) {
             await evaluate("window.directorDeskUpdates.check()");
