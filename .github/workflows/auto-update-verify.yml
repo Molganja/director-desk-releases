@@ -1,0 +1,180 @@
+# 装旧版，用调试口走页面上那两个按钮（检查更新、更新），等它自己换好、重开，核对版本和旧数据。只能更新到已经公开的版本。
+name: 软件内更新验证
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_tag:
+        description: 从哪一版升，例如 v1.0.2-private.30；英特尔单独那份写 v1.0.2-private.30-intel
+        required: true
+        type: string
+      to_version:
+        description: 应该升到的版本，例如 1.0.2-private.32
+        required: true
+        type: string
+      machine:
+        description: 哪种机器
+        required: true
+        type: choice
+        options: [windows-2025, macos-15, macos-15-intel]
+
+permissions: {}
+
+jobs:
+  update:
+    name: ${{ inputs.machine }}：${{ inputs.from_tag }} → ${{ inputs.to_version }}
+    runs-on: ${{ inputs.machine }}
+    timeout-minutes: 30
+    # 只有带写权限的令牌才看得到草稿；令牌只给下载那一步
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      FROM_TAG: ${{ inputs.from_tag }}
+      TO_VERSION: ${{ inputs.to_version }}
+      MACHINE: ${{ inputs.machine }}
+      ROOT_SHA256: 012dc292c9b6f735dd938a0c05bd8008995c50fa29a50f50d7a8c0a049bc3c0f
+    steps:
+      - name: 下载旧版安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$FROM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-private\.[0-9]+(-intel)?$ && "$TO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-private\.[0-9]+$ ]]
+          case "$MACHINE" in windows-2025) suffix=-win-x64.exe ;; macos-15) suffix=-mac-arm64.dmg ;; *) suffix=-mac-x64.dmg ;; esac
+          asset="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$FROM_TAG\") | .assets[] | select(.name | endswith(\"$suffix\")) | .id")"
+          [[ "$asset" =~ ^[0-9]+$ ]] || { echo "没找到唯一的旧版安装包"; exit 1; }
+          case "$MACHINE" in windows-2025) file=old.exe ;; *) file=old.dmg ;; esac
+          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "$file"
+
+      - name: 首次信任并安装旧版（Windows）
+        if: inputs.machine == 'windows-2025'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+          $signed = [System.Security.Cryptography.Pkcs.SignedCms]::new()
+          $bytes = [IO.File]::ReadAllBytes("$PWD\old.exe")
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $directory = $pe + 24 + $(if ([BitConverter]::ToUInt16($bytes, $pe + 24) -eq 0x20b) { 112 } else { 96 }) + 32
+          $offset = [BitConverter]::ToInt32($bytes, $directory)
+          $length = [BitConverter]::ToInt32($bytes, $offset)
+          $signed.Decode($bytes[($offset + 8)..($offset + $length - 1)])
+          $root = @($signed.Certificates | Where-Object { $_.GetCertHashString($sha).ToLower() -eq $env:ROOT_SHA256 })
+          if ($root.Count -ne 1) { throw '签名里没有带固定的根证书' }
+          foreach ($name in 'Root', 'TrustedPublisher') {
+            $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($name, 'LocalMachine')
+            $store.Open('ReadWrite'); $store.Add($(if ($name -eq 'Root') { $root[0] } else { (Get-AuthenticodeSignature old.exe).SignerCertificate })); $store.Close()
+          }
+          tzutil /s "China Standard Time"
+          $process = Start-Process "$PWD\old.exe" -ArgumentList '/S' -PassThru
+          $null = $process.Handle
+          if (-not $process.WaitForExit(180000) -or $process.ExitCode -ne 0) { throw "旧版没装上：$($process.ExitCode)" }
+
+      - name: 首次信任并安装旧版（Mac）
+        if: inputs.machine != 'windows-2025'
+        run: |
+          set -euo pipefail
+          mkdir mount && hdiutil attach -nobrowse -readonly -mountpoint "$PWD/mount" old.dmg >/dev/null
+          ditto mount/编导工作台.app /Applications/编导工作台.app && hdiutil detach "$PWD/mount" >/dev/null
+          codesign -d --extract-certificates=chain- /Applications/编导工作台.app 2>/dev/null
+          root="$(ls chain-* | sort -t- -k2 -n | tail -1)"
+          [[ "$(shasum -a 256 "$root" | cut -d' ' -f1)" == "$ROOT_SHA256" ]]
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$root"
+
+      - name: 点检查更新、点更新，等它换好重开
+        run: |
+          set -euo pipefail
+          cat > update.mjs <<'SCRIPT'
+          import { spawn, spawnSync } from "node:child_process";
+          import fs from "node:fs";
+          import os from "node:os";
+          import path from "node:path";
+
+          const windows = process.platform === "win32";
+          const target = process.env.TO_VERSION;
+          const from = process.env.FROM_TAG.replace(/^v|-intel$/gu, "");
+          const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          const report = (text) => { console.log(text); fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${text}\n`); };
+          const root = windows ? path.join(process.env.LOCALAPPDATA, "Programs") : "/Applications";
+          const home = windows
+            ? path.join(root, fs.readdirSync(root).find((name) => fs.existsSync(path.join(root, name, "resources", "app.asar"))))
+            : path.join(root, "编导工作台.app", "Contents");
+          const resources = path.join(home, windows ? "resources" : "Resources");
+          const exe = windows ? path.join(home, fs.readdirSync(home).find((name) => name.endsWith(".exe") && !/^uninstall/i.test(name))) : path.join(home, "MacOS", "编导工作台");
+          const data = windows ? path.join(process.env.APPDATA, "DirectorDesk") : path.join(os.homedir(), "Library", "Application Support", "DirectorDesk");
+          const log = path.join(data, "logs", "desktop.log");
+          const node = path.join(resources, "runtime", "node", windows ? "node.exe" : "bin/node");
+          // 装着的是哪一版：直接读程序包里的 package.json
+          const installedVersion = () => {
+            try {
+              const archive = fs.readFileSync(path.join(resources, "app.asar"));
+              const entry = JSON.parse(archive.subarray(16, 16 + archive.readUInt32LE(12)).toString("utf8")).files["package.json"];
+              const start = 8 + archive.readUInt32LE(4) + Number(entry.offset);
+              return JSON.parse(archive.subarray(start, start + entry.size).toString("utf8")).version;
+            } catch { return ""; }
+          };
+          const sql = (code) => {
+            const result = spawnSync(node, ["-e", `const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[1]);db.exec("PRAGMA busy_timeout=5000");${code}`, path.join(data, "jixiao.db")], { encoding: "utf8" });
+            if (result.status !== 0) throw new Error(`读写数据库失败：${result.stderr.slice(0, 200)}`);
+            return result.stdout.trim();
+          };
+          const starts = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("主窗口已加载").length - 1 : 0);
+
+          if (installedVersion() !== from) throw new Error(`装上的不是 ${from}：${installedVersion()}`);
+          spawn(exe, ["--remote-debugging-port=9333"], { stdio: "ignore", detached: true }).unref();
+          for (let second = 0; starts() < 1; second += 1) { if (second > 180) throw new Error("旧版没有启动完成"); await wait(1000); }
+          await wait(3000);
+          sql(`db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES ('更新前的数据', 1, 1)")`);
+          const page = (await (await fetch("http://127.0.0.1:9333/json")).json()).find((item) => item.type === "page" && item.url.includes("127.0.0.1"));
+          const socket = new WebSocket(page.webSocketDebuggerUrl);
+          await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+          let id = 0;
+          const pending = new Map();
+          socket.onmessage = (event) => { const message = JSON.parse(event.data); pending.get(message.id)?.(message.result ?? message); };
+          const evaluate = (expression) => Promise.race([
+            new Promise((resolve) => { id += 1; pending.set(id, (result) => resolve(result?.result?.value)); socket.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } })); }),
+            wait(60_000).then(() => "没有回答"),
+          ]);
+          let status = {};
+          for (let turn = 0; turn < 8 && status?.available_version !== target; turn += 1) {
+            await evaluate("window.directorDeskUpdates.check().then(JSON.stringify)");
+            await wait(4000);
+            status = JSON.parse(await evaluate("window.directorDeskUpdates.getStatus().then(JSON.stringify)"));
+          }
+          if (status.available_version !== target) throw new Error(`没查到 ${target}：${JSON.stringify(status).slice(0, 300)}`);
+          report(`${from} 查到新版 ${target}`);
+          const before = starts();
+          const began = Date.now();
+          // 点下去软件会自己退出，不等它回话
+          void evaluate("window.directorDeskUpdates.install().then(JSON.stringify)").then((answer) => console.log(`点更新的回答：${answer}`)).catch(() => {});
+          let last = "";
+          let installing = 0;
+          for (;;) {
+            await wait(1000);
+            const seconds = Math.round((Date.now() - began) / 1000);
+            if (socket.readyState === 1) {
+              const now = await Promise.race([evaluate("window.directorDeskUpdates.getStatus().then((s) => s.state + ' ' + s.message)"), wait(3000).then(() => "")]);
+              if (now && now !== last) { console.log(`${seconds} 秒：${now}`); last = now; }
+              if (!installing && String(now).startsWith("installing")) installing = Date.now();
+            }
+            if (installedVersion() === target && starts() > before) break;
+            if (starts() > before && installedVersion() === from) throw new Error(`${seconds} 秒：没换成，重开的还是 ${from}`);
+            if (seconds > 600) throw new Error(`十分钟没换好，装着的是 ${installedVersion() || "读不出"}`);
+          }
+          report(`已自己换成 ${target} 并重开，共 ${Math.round((Date.now() - began) / 1000)} 秒${installing ? `，其中安装 ${Math.round((Date.now() - installing) / 1000)} 秒` : ""}`);
+          await wait(5000);
+          if (sql(`console.log(db.prepare("SELECT COUNT(*) c FROM bank_accounts WHERE name = '更新前的数据'").get().c)`) !== "1") throw new Error("更新后旧数据不见了");
+          report("旧数据还在");
+          if (!windows) {
+            const check = spawnSync("codesign", ["--verify", "--deep", "--strict", "/Applications/编导工作台.app"], { encoding: "utf8" });
+            if (check.status !== 0) throw new Error(`更新后签名不完整：${check.stderr.slice(0, 200)}`);
+            const arch = spawnSync("lipo", ["-archs", exe], { encoding: "utf8" }).stdout.trim();
+            if (arch !== (process.arch === "arm64" ? "arm64" : "x86_64")) throw new Error(`换成了别的芯片的包：${arch}`);
+            report(`更新后签名完整，芯片还是 ${arch}`);
+          }
+          process.exit(0);
+          SCRIPT
+          node update.mjs
