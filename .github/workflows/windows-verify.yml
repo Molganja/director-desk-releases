@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 要验证的草稿，例如 v1.0.2-private.28
+        description: 要验证的草稿，例如 v1.0.2-private.29
         required: true
         type: string
       manifest_sha256:
@@ -19,7 +19,7 @@ on:
         required: false
         type: string
       confirmation:
-        description: 留空只验证；填 PUBLISH 加发布名（例如 PUBLISH v1.0.2-private.28），验证通过后放出
+        description: 留空只验证；填 PUBLISH 加发布名（例如 PUBLISH v1.0.2-private.29），验证通过后放出
         required: false
         type: string
 
@@ -159,12 +159,19 @@ jobs:
               for (const file of files) { fs.appendFileSync(file, "b"); if (fs.readFileSync(file, "utf8") !== "ab") throw new Error("读写不对"); }
               db = open(); db.exec("INSERT INTO t VALUES (2)"); if (db.prepare("SELECT COUNT(*) c FROM t").get().c !== 2) throw new Error("库不对"); db.close();
               fs.mkdirSync(path.join(tree, "新文件夹")); fs.writeFileSync(path.join(tree, "新文件夹", "新.txt"), "c"); fs.readFileSync(path.join(tree, "新文件夹", "新.txt"));
+              // 再拿刚导入的数据包来一遍：装机必走“导入数据包”，导完要每个文件都能读、库能开
+              const imported = path.join(path.dirname(tree), "导入测试");
+              if (fs.existsSync(imported)) {
+                require(module).hardenWindowsDataTree(imported);
+                for (const item of fs.readdirSync(imported, { recursive: true, withFileTypes: true })) if (item.isFile()) fs.readFileSync(path.join(item.parentPath, item.name));
+                db = new DatabaseSync(path.join(imported, "jixiao.db")); db.prepare("SELECT COUNT(*) c FROM bank_accounts").get(); db.close();
+              }
               console.log(took);
             `, module, tree]).trim();
             const rules = run(path.join(process.env.SystemRoot, "System32", "icacls.exe"), [path.join(tree, "uploads", "0", "文件0.txt")]);
             console.log(rules);
             if (/Everyone|BUILTIN\\Users|Authenticated Users/i.test(rules)) throw new Error("收紧后别的用户还能读");
-            report(`权限收紧后照常读写，2000 个文件用了 ${took} 毫秒`);
+            report(`权限收紧后照常读写，2000 个文件用了 ${took} 毫秒；导入的数据包收紧后也能读`);
             process.exit(0);
           }
           const exe = fs.readdirSync(installDir).find((name) => name.endsWith(".exe") && !/^uninstall/i.test(name));
@@ -224,6 +231,52 @@ jobs:
               if (!later) throw new Error("到了重试时间，任务没有被领走");
               if (Date.parse(`${later.started_at.replace(" ", "T")}+08:00`) < due - 1000) throw new Error("没到重试时间就领走了");
               report(`${mode}：重试时间没到不领，到点就领`);
+
+              // 窗口最小化时来一条新爆款，要弹系统通知；截整屏，再去系统的通知库里找
+              const windowState = (state) => run("powershell.exe", ["-NoProfile", "-Command", `
+                Add-Type -Name W -Namespace N -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int n);'
+                $h = (Get-Process -Id ${app.pid}).MainWindowHandle; if ($h -eq 0) { throw 'no window' }
+                [void][N.W]::ShowWindow($h, ${state})`]);
+              const screen = (name) => spawnSync("powershell.exe", ["-NoProfile", "-Command", `
+                Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+                $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+                [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $i.Save('${path.resolve("shots", name)}')`]);
+              const handle = spawnSync("powershell.exe", ["-NoProfile", "-Command", `(Get-Process -Id ${app.pid}).MainWindowHandle`], { encoding: "utf8" }).stdout.trim();
+              console.log(`主窗口句柄 ${handle}`);
+              windowState(6);
+              await wait(1500);
+              sql(`const id=db.prepare("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES ('通知测试', 1, 1)").run().lastInsertRowid;
+                db.prepare("INSERT INTO bank_watch_works (account_id, aweme_id, title, status, viral_at) VALUES (?, 'notify-1', '通知测试作品', 'viral', datetime('now','localtime'))").run(id)`);
+              const store = path.join(process.env.LOCALAPPDATA, "Microsoft", "Windows", "Notifications", "wpndatabase.db");
+              const inCenter = () => {
+                if (!fs.existsSync(store)) return -1;
+                const result = spawnSync(node, ["-e", `const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[1],{readOnly:true});
+                  console.log(db.prepare("SELECT COUNT(*) c FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE h.PrimaryId = 'com.directordesk.app'").get().c)`, store], { encoding: "utf8" });
+                return result.status === 0 ? Number(result.stdout) : -1;
+              };
+              let notices = 0;
+              for (let turn = 0; turn < 24 && notices < 1; turn += 1) { await wait(2000); notices = inCenter(); }
+              screen("notification-screen.png");
+              const failedNotice = fs.readFileSync(log, "utf8").match(/系统通知没发出去[^\n]*/u)?.[0];
+              if (failedNotice) throw new Error(failedNotice);
+              if (notices < 0) report(`${mode}：通知没报错，但这台机器读不到系统通知库，弹没弹看截图`);
+              else if (!notices) throw new Error("窗口最小化时来了新爆款，系统里没有通知");
+              else report(`${mode}：窗口最小化时来了新爆款，系统通知已弹`);
+              windowState(9);
+              await wait(1500);
+
+              // 同一页的两种字重，给使用的人挑
+              for (const route of ["/bank/accounts", "/desktop/settings"]) {
+                for (const weight of [400, 600]) {
+                  await send("Page.navigate", { url: origin + route });
+                  await wait(2500);
+                  await evaluate(`document.documentElement.style.setProperty("--font-weight-medium", "${weight}")`);
+                  await wait(300);
+                  const shot = await send("Page.captureScreenshot", { format: "png" });
+                  fs.writeFileSync(path.join("shots", `weight-${weight}${route.replaceAll("/", "_")}.png`), Buffer.from(shot.data, "base64"));
+                }
+              }
+              sql(`db.exec("DELETE FROM bank_watch_works WHERE aweme_id = 'notify-1'; DELETE FROM bank_accounts WHERE name = '通知测试'")`);
             }
             socket.close();
           } finally {
