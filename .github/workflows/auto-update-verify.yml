@@ -77,7 +77,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           # 公开的根证书，和发给使用者的“首次信任”文件是同一份；旧版安装包的签名里没带它
-          [IO.File]::WriteAllBytes("$PWD\root.cer", [Convert]::FromBase64String($env:ROOT_CERTIFICATE -replace '\s', ''))
+          [IO.File]::WriteAllBytes("$PWD\root.cer", [Convert]::FromBase64String(($env:ROOT_CERTIFICATE -replace '\s', '')))
           if ((Get-FileHash root.cer -Algorithm SHA256).Hash.ToLower() -ne $env:ROOT_SHA256) { throw 'root certificate mismatch' }
           $root = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new("$PWD\root.cer")
           foreach ($name in 'Root', 'TrustedPublisher') {
