@@ -1,0 +1,173 @@
+# 验的是草稿里的英特尔包：核对哈希、架构、签名，装上跑通。只验证，不放出。全部用空数据。
+name: 英特尔 Mac 安装验证
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要验证的草稿，例如 v1.0.2-private.31
+        required: true
+        type: string
+      dmg_sha256:
+        description: 打包作业摘要里写的安装包 SHA-256
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    # 只有带写权限的令牌才看得到草稿；令牌只给下载那一步，不给被测程序
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      DMG_SHA256: ${{ inputs.dmg_sha256 }}
+    steps:
+      - name: 下载并核对安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-private\.[0-9]+(-intel)?$ && "$DMG_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          asset="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .assets[] | select(.name | endswith(\"-mac-x64.dmg\")) | .id")"
+          [[ "$asset" =~ ^[0-9]+$ ]] || { echo "草稿里的英特尔安装包应该只有一个"; exit 1; }
+          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > intel.dmg
+          [[ "$(shasum -a 256 intel.dmg | cut -d' ' -f1)" == "$DMG_SHA256" ]] || { echo "哈希对不上"; exit 1; }
+          echo "- 哈希一致，机器 $(uname -m)，macOS $(sw_vers -productVersion)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: 安装，核对架构和签名
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]]
+          mkdir mount && hdiutil attach -nobrowse -readonly -mountpoint "$PWD/mount" intel.dmg >/dev/null
+          ditto mount/编导工作台.app /Applications/编导工作台.app && hdiutil detach "$PWD/mount" >/dev/null
+          app=/Applications/编导工作台.app
+          codesign --verify --deep --strict "$app"
+          for file in "$app/Contents/MacOS/编导工作台" "$app"/Contents/Resources/runtime/{node/bin/node,ffmpeg/ffmpeg,ffmpeg/ffprobe} "$app"/Contents/Resources/app/node_modules/@img/sharp-darwin-x64/lib/*.node; do
+            [[ "$(lipo -archs "$file")" == x86_64 ]] || { echo "$file 不是 x86_64"; exit 1; }
+          done
+          echo "- 签名完整，主程序、Node、ffmpeg、ffprobe、图片组件都是 x86_64，最低系统 $(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: 装好的程序真跑一遍
+        run: |
+          set -euo pipefail
+          mkdir -p shots
+          cat > check.mjs <<'SCRIPT'
+          import { spawn, spawnSync } from "node:child_process";
+          import fs from "node:fs";
+          import os from "node:os";
+          import path from "node:path";
+
+          const contents = "/Applications/编导工作台.app/Contents";
+          const resources = path.join(contents, "Resources");
+          const data = path.join(os.homedir(), "Library", "Application Support", "DirectorDesk");
+          const log = path.join(data, "logs", "desktop.log");
+          const temp = process.env.RUNNER_TEMP;
+          const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          const report = (text) => { console.log(text); fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${text}\n`); };
+          const node = path.join(resources, "runtime", "node", "bin", "node");
+          const run = (file, args, options = {}) => {
+            const result = spawnSync(file, args, { encoding: "utf8", ...options });
+            if (result.status !== 0) throw new Error(`${path.basename(file)} ${args[0]} 失败：${(result.stderr || result.stdout || result.error || "").toString().slice(0, 300)}`);
+            return result.stdout;
+          };
+          const database = path.join(data, "jixiao.db");
+          const sql = (code) => run(node, ["-e", `const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(${JSON.stringify(database)});db.exec("PRAGMA busy_timeout=5000");${code}`]).trim();
+          const listFiles = () => fs.readdirSync(contents, { recursive: true, withFileTypes: true }).filter((item) => item.isFile())
+            .map((item) => { const file = path.join(item.parentPath, item.name); return `${path.relative(contents, file)} ${fs.statSync(file).size}`; });
+          const installed = new Set(listFiles());
+
+          const app = spawn(path.join(contents, "MacOS", "编导工作台"), ["--remote-debugging-port=9333"], { stdio: "ignore" });
+          let exited = false;
+          app.on("exit", () => { exited = true; });
+          try {
+            for (let second = 0; ; second += 1) {
+              if (fs.existsSync(log) && fs.readFileSync(log, "utf8").includes("主窗口已加载")) break;
+              if (exited) throw new Error("程序自己退出了");
+              if (second > 180) throw new Error("三分钟内没有启动完成");
+              await wait(1000);
+            }
+            report("启动成功");
+            const page = (await (await fetch("http://127.0.0.1:9333/json")).json()).find((item) => item.type === "page" && item.url.includes("127.0.0.1"));
+            const socket = new WebSocket(page.webSocketDebuggerUrl);
+            await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+            let id = 0;
+            const pending = new Map();
+            socket.onmessage = (event) => { const message = JSON.parse(event.data); pending.get(message.id)?.(message.result ?? message); };
+            const send = (method, params = {}) => new Promise((resolve) => { id += 1; pending.set(id, resolve); socket.send(JSON.stringify({ id, method, params })); });
+            const evaluate = async (expression) => (await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })).result?.value;
+            const origin = new URL(page.url).origin;
+            const titles = { "/bank/dynamics": "查对标", "/bank/inspirations": "查对标", "/bank/accounts": "定对标", "/bank/library": "知识库",
+              "/bank/replica": "复刻", "/bank/profile": "我们的资料", "/bank/dubbing": "配音", "/desktop/settings": "设置" };
+            for (const [route, title] of Object.entries(titles)) {
+              const status = await evaluate(`fetch(${JSON.stringify(route)}).then((response) => response.status)`);
+              await send("Page.navigate", { url: origin + route });
+              await wait(3500);
+              const state = await evaluate("({ path: location.pathname, title: document.querySelector('h1')?.innerText.trim(), failed: /Application error/.test(document.body.innerText) })");
+              const shot = await send("Page.captureScreenshot", { format: "png" });
+              fs.writeFileSync(path.join("shots", `${route.replaceAll("/", "_").slice(1)}.png`), Buffer.from(shot.data, "base64"));
+              if (status !== 200 || state?.path !== route || state.failed || state.title !== title) throw new Error(`页面打不开：${route} ${status} ${JSON.stringify(state)}`);
+            }
+            report(`${Object.keys(titles).length} 个页面都能打开`);
+
+            // 排一条已停用的任务：后台会领走、写上时间，再报停用，不联网
+            const task = Number(sql(`console.log(db.prepare("INSERT INTO ai_tasks (kind, created_by) VALUES ('改写文案', 1)").run().lastInsertRowid)`));
+            let row = null;
+            for (const until = Date.now() + 200_000; Date.now() < until; await wait(3000)) {
+              row = JSON.parse(sql(`console.log(JSON.stringify(db.prepare("SELECT attempts, started_at FROM ai_tasks WHERE id = ?").get(${task})))`));
+              if (row.attempts > 0) break;
+            }
+            if (!row?.attempts) throw new Error("后台三分多钟没有领走任务");
+            const off = Math.round((Date.parse(`${row.started_at.replace(" ", "T")}+08:00`) - Date.now()) / 60_000);
+            if (Math.abs(off) > 2) throw new Error(`库里的时间和北京时间差 ${off} 分钟：${row.started_at}`);
+            report("后台领走了任务，库里写的是北京时间");
+            const troubles = fs.readFileSync(log, "utf8").split("\n").filter((line) => /Bad CPU|dlopen|EXC_|SIGILL|Cannot find module/u.test(line));
+            if (troubles.length) throw new Error(`日志里有程序装载错误：${troubles[0].slice(0, 200)}`);
+            socket.close();
+          } finally {
+            app.kill("SIGTERM");
+            for (let second = 0; second < 15 && !exited; second += 1) await wait(1000);
+            if (!exited) app.kill("SIGKILL");
+          }
+          const changed = listFiles().filter((item) => !installed.has(item));
+          if (changed.length) throw new Error(`运行时改动了程序目录：${changed.slice(0, 3).join("、")}`);
+          run("codesign", ["--verify", "--deep", "--strict", path.dirname(contents)]);
+          report("能正常退出，跑完程序目录没变、签名仍完整");
+
+          if (run(node, ["-p", "process.arch"]).trim() !== "x64") throw new Error("自带 Node 不是 x64");
+          run(node, ["-e", "require('sharp')({create:{width:640,height:480,channels:3,background:'red'}}).resize(64).jpeg().toBuffer().then(b=>process.exit(b.length>50?0:1))"], { cwd: path.join(resources, "app") });
+          const ffmpeg = path.join(resources, "runtime", "ffmpeg", "ffmpeg");
+          const probe = (file) => Number(run(path.join(path.dirname(ffmpeg), "ffprobe"), ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file]));
+          const parts = [440, 880].map((tone) => { const file = path.join(temp, `${tone}.wav`); run(ffmpeg, ["-loglevel", "error", "-y", "-f", "lavfi", "-i", `sine=frequency=${tone}:sample_rate=24000:duration=1`, file]); return file; });
+          const trim = "silenceremove=start_periods=1:start_threshold=-50dB";
+          const joined = path.join(temp, "整条.mp3");
+          run(ffmpeg, ["-loglevel", "error", ...parts.flatMap((file) => ["-i", file]), "-filter_complex",
+            `[0:a]aresample=24000,${trim},areverse,${trim},areverse,apad=pad_dur=0.500[a0];[1:a]aresample=24000,${trim},areverse,${trim},areverse[a1];[a0][a1]concat=n=2:v=0:a=1[out]`,
+            "-map", "[out]", "-ac", "1", "-c:a", "libmp3lame", "-q:a", "2", "-y", joined]);
+          const seconds = probe(joined);
+          if (!(seconds > 2.3 && seconds < 2.8)) throw new Error(`拼出来的音频时长不对：${seconds}`);
+          const video = path.join(temp, "片子.mp4");
+          run(ffmpeg, ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=640x360:d=2:r=25", "-c:v", "mpeg4", video]);
+          run(ffmpeg, ["-loglevel", "error", "-y", "-ss", "1", "-i", video, "-frames:v", "1", path.join(temp, "帧.jpg")]);
+          if (fs.statSync(path.join(temp, "帧.jpg")).size < 1000) throw new Error("抽帧没有出图");
+          report("自带的 Node、图片组件、ffmpeg 都能运行：拼接配音、抽帧都对");
+
+          const pack = path.join(temp, "空数据.ddpack");
+          const script = path.join(resources, "data-pack.mjs");
+          run(node, [script, "export", data, pack]);
+          const result = JSON.parse(run(node, [script, "import", pack, path.join(temp, "导入测试")]).trim().split("\n").at(-1));
+          if (!result.ok) throw new Error("数据包导入失败");
+          report("数据包能导出、能导入（测试数据）");
+          SCRIPT
+          node check.mjs
+
+      - name: 存下逐页截图（空数据）
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: intel-mac-screenshots-${{ github.run_id }}
+          path: shots/*.png
+          retention-days: 7
