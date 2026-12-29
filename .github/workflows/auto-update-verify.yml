@@ -17,6 +17,10 @@ on:
         required: true
         type: choice
         options: [windows-2025, macos-15, macos-15-intel]
+      stretch:
+        description: 对照用：把旧版等安装器接管的 15 秒放长到 120 秒（只为找原因，不算真实结果）
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -35,6 +39,7 @@ jobs:
       FROM_TAG: ${{ inputs.from_tag }}
       TO_VERSION: ${{ inputs.to_version }}
       MACHINE: ${{ inputs.machine }}
+      STRETCH: ${{ inputs.stretch }}
       ROOT_SHA256: 012dc292c9b6f735dd938a0c05bd8008995c50fa29a50f50d7a8c0a049bc3c0f
     steps:
       - name: 下载旧版安装包
@@ -140,10 +145,20 @@ jobs:
           const starts = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("主窗口已加载").length - 1 : 0);
 
           if (installedVersion() !== from) throw new Error(`装上的不是 ${from}：${installedVersion()}`);
-          spawn(exe, ["--remote-debugging-port=9333"], { stdio: "ignore", detached: true }).unref();
+          const stretch = process.env.STRETCH === "true";
+          spawn(exe, ["--remote-debugging-port=9333", ...(stretch ? ["--inspect=9444"] : [])], { stdio: "ignore", detached: true }).unref();
           for (let second = 0; starts() < 1; second += 1) { if (second > 180) throw new Error("旧版没有启动完成"); await wait(1000); }
           await wait(3000);
           sql(`db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES ('更新前的数据', 1, 1)")`);
+          if (stretch) {
+            const main = new WebSocket((await (await fetch("http://127.0.0.1:9444/json")).json())[0].webSocketDebuggerUrl);
+            await new Promise((resolve, reject) => { main.onopen = resolve; main.onerror = reject; });
+            const answer = new Promise((resolve) => { main.onmessage = (event) => resolve(event.data); });
+            main.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { returnByValue: true, expression: "(() => { const real = globalThis.setTimeout; globalThis.setTimeout = (run, ms, ...rest) => real(run, ms === 15000 ? 120000 : ms, ...rest); return 'ok'; })()" } }));
+            if (!(await answer).includes('"ok"')) throw new Error("没能放长等待时间");
+            main.close();
+            report("对照：等安装器接管的时间放长到 120 秒");
+          }
           const page = (await (await fetch("http://127.0.0.1:9333/json")).json()).find((item) => item.type === "page" && item.url.includes("127.0.0.1"));
           const socket = new WebSocket(page.webSocketDebuggerUrl);
           await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
