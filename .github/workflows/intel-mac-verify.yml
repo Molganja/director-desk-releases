@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 要验证的草稿，例如 v1.0.2-private.31
+        description: 要验证的草稿，例如 v1.0.2-private.32
         required: true
         type: string
       dmg_sha256:
@@ -110,6 +110,12 @@ jobs:
               const shot = await send("Page.captureScreenshot", { format: "png" });
               fs.writeFileSync(path.join("shots", `${route.replaceAll("/", "_").slice(1)}.png`), Buffer.from(shot.data, "base64"));
               if (status !== 200 || state?.path !== route || state.failed || state.title !== title) throw new Error(`页面打不开：${route} ${status} ${JSON.stringify(state)}`);
+              if (route === "/bank/dubbing" && fs.existsSync(path.join(resources, "app", "lib", "license.mjs"))) {
+                // 空数据、没解锁：配音要锁着，申请码要读得出这台电脑的标识
+                const locked = await evaluate("({ code: document.querySelector('span.select-all')?.innerText.trim() || '', box: Boolean(document.querySelector('textarea[name=code]')), text: document.body.innerText.slice(0, 300) })");
+                if (!/^[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}$/u.test(locked.code) || !locked.box) throw new Error(`配音锁页不对：${JSON.stringify(locked)}`);
+                report(`配音是锁的，申请码读得出（${locked.code.slice(0, 4)}-…），有填解锁码的地方`);
+              }
             }
             report(`${Object.keys(titles).length} 个页面都能打开`);
 
@@ -154,6 +160,13 @@ jobs:
           run(ffmpeg, ["-loglevel", "error", "-y", "-ss", "1", "-i", video, "-frames:v", "1", path.join(temp, "帧.jpg")]);
           if (fs.statSync(path.join(temp, "帧.jpg")).size < 1000) throw new Error("抽帧没有出图");
           report("自带的 Node、图片组件、ffmpeg 都能运行：拼接配音、抽帧都对");
+          // 图文和封面的缩图：webp 解出来、存成 jpg；苹果手机的图是 hevc
+          const webp = path.join(temp, "图.webp");
+          run(node, ["-e", `require("sharp")({create:{width:900,height:1200,channels:3,background:"red"}}).webp().toFile(process.argv[1]).then(()=>process.exit(0),()=>process.exit(1))`, webp], { cwd: path.join(resources, "app") });
+          run(ffmpeg, ["-loglevel", "error", "-y", "-i", webp, "-vf", "scale=600:-2", "-c:v", "mjpeg", "-frames:v", "1", `${webp}.jpg`]);
+          if (fs.statSync(`${webp}.jpg`).size < 500) throw new Error("webp 没缩出图");
+          if (!/\bhevc\b/u.test(run(ffmpeg, ["-hide_banner", "-decoders"]))) throw new Error("自带 ffmpeg 没有 hevc 解码");
+          report("自带 ffmpeg 能缩 webp 图片，带 hevc 解码");
 
           const pack = path.join(temp, "空数据.ddpack");
           const script = path.join(resources, "data-pack.mjs");

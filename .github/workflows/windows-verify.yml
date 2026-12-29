@@ -1,4 +1,4 @@
-# Windows 真机安装验证。
+# 这个文件放在源码仓库里不会运行；经同意后才复制到公开仓库的 .github/workflows/。
 # 验的是草稿（没公开的发布）：核对清单、签名，装机跑通；另外填了确认词才把同一份草稿放出。
 # 不带源码、签名密钥、数据包；全部用空数据。
 name: Windows 安装验证
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 要验证的草稿，例如 v1.0.2-private.29
+        description: 要验证的草稿，例如 v1.0.2-private.32
         required: true
         type: string
       manifest_sha256:
@@ -19,7 +19,7 @@ on:
         required: false
         type: string
       confirmation:
-        description: 留空只验证；填 PUBLISH 加发布名（例如 PUBLISH v1.0.2-private.29），验证通过后放出
+        description: 留空只验证；填 PUBLISH 加发布名（例如 PUBLISH v1.0.2-private.32），验证通过后放出
         required: false
         type: string
 
@@ -212,6 +212,12 @@ jobs:
                 fs.writeFileSync(path.join("shots", `${route.replaceAll("/", "_").slice(1)}.png`), Buffer.from(shot.data, "base64"));
               }
               if (status !== 200 || state?.path !== route || state.failed || (mode === "旧版" ? state.size < 15 : state.title !== titles[route])) throw new Error(`页面打不开：${route} ${status} ${JSON.stringify(state)}`);
+              if (route === "/bank/dubbing" && mode !== "旧版" && fs.existsSync(path.join(resources, "app", "lib", "license.mjs"))) {
+                // 空数据、没解锁：配音要锁着，申请码要读得出这台电脑的标识
+                const locked = await evaluate("({ code: document.querySelector('span.select-all')?.innerText.trim() || '', box: Boolean(document.querySelector('textarea[name=code]')), text: document.body.innerText.slice(0, 300) })");
+                if (!/^[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}$/u.test(locked.code) || !locked.box) throw new Error(`配音锁页不对：${JSON.stringify(locked)}`);
+                report(`${mode}：配音是锁的，申请码读得出（${locked.code.slice(0, 4)}-…），有填解锁码的地方`);
+              }
             }
             report(`${mode}：${routes.length} 个页面都能打开`);
             if (mode !== "旧版") {
@@ -288,6 +294,15 @@ jobs:
           run(ffmpeg, ["-hide_banner", "-version"]);
           run(node, ["-e", "require('sharp')({create:{width:4,height:4,channels:3,background:'red'}}).png().toBuffer().then(b=>process.exit(b.length>50?0:1))"], { cwd: path.join(resources, "app") });
           report(`${mode}：自带的 Node、ffmpeg、图片组件都能运行`);
+          if (mode !== "旧版") {
+            // 图文和封面的缩图：webp 解出来、存成 jpg；苹果手机的图是 hevc
+            const webp = path.join(process.env.RUNNER_TEMP, "图.webp");
+            run(node, ["-e", `require("sharp")({create:{width:900,height:1200,channels:3,background:"red"}}).webp().toFile(process.argv[1]).then(()=>process.exit(0),()=>process.exit(1))`, webp], { cwd: path.join(resources, "app") });
+            run(ffmpeg, ["-loglevel", "error", "-y", "-i", webp, "-vf", "scale=600:-2", "-c:v", "mjpeg", "-frames:v", "1", `${webp}.jpg`]);
+            if (fs.statSync(`${webp}.jpg`).size < 500) throw new Error("webp 没缩出图");
+            if (!/\bhevc\b/u.test(run(ffmpeg, ["-hide_banner", "-decoders"]))) throw new Error("自带 ffmpeg 没有 hevc 解码");
+            report(`${mode}：自带 ffmpeg 能缩 webp 图片，带 hevc 解码`);
+          }
 
           if (mode !== "旧版") {
             const temp = process.env.RUNNER_TEMP;
