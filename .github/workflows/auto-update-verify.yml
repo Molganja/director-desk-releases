@@ -238,12 +238,12 @@ jobs:
             throw new Error("没等到系统组件解包");
           };
           // 软件还在正常用：没重开、页面服务有回应、版本没变
-          const alive = async () => {
-            const url = await evaluate("location.origin");
-            const served = await fetch(`${url}/desktop/settings`).then((r) => r.status, () => 0);
-            const workers = spawnSync("pgrep", ["-f", "Contents/Resources/runtime/node/bin/node"], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean).length;
-            if (starts() !== before || installedVersion() !== from || served !== 200 || !workers) throw new Error(`旧版不在正常用：重开 ${starts() - before} 次，装着 ${installedVersion()}，页面 ${served}，后台进程 ${workers}`);
-            return `页面 ${served}，后台进程 ${workers} 个`;
+          const jobs = () => fs.readFileSync(log, "utf8").split("[worker:background]").length - 1;
+          const alive = async (jobsBefore) => {
+            const served = await evaluate("fetch('/desktop/settings', { cache: 'no-store' }).then((r) => r.status, () => 0)");
+            const worked = jobsBefore === undefined ? "" : jobs() - jobsBefore;
+            if (starts() !== before || installedVersion() !== from || served !== 200 || worked === 0) throw new Error(`旧版不在正常用：重开 ${starts() - before} 次，装着 ${installedVersion()}，页面 ${served}，这期间后台跑了 ${worked} 轮`);
+            return `页面 ${served}，这期间后台跑了 ${worked} 轮`;
           };
           if (scenario === "fail") {
             const result = evaluate("window.directorDeskUpdates.install().then((r) => r.code + ' ' + r.message)");
@@ -254,9 +254,10 @@ jobs:
             if (!String(after).startsWith("install_failed")) throw new Error(`失败后的状态不对：${after}`);
             report(`界面状态：${after}`);
             report(`弹窗：${await inspect("globalThis.shown.at(-1)")}`);
+            const worked = jobs();
             // 旧做法在这时候已经停了后台；多看 70 秒，确认没有自己重开
             await wait(70_000);
-            report(`没装上以后旧版照常用：${await alive()}`);
+            report(`没装上以后旧版照常用：${await alive(worked)}`);
           }
           const began = Date.now();
           // 点下去软件会自己退出，不等它回话
@@ -264,8 +265,9 @@ jobs:
             const pid = await unpacker();
             process.kill(pid, "SIGSTOP");
             const since = Date.now();
+            const worked = jobs();
             for (let turn = 0; turn < 15; turn += 1) { await wait(10_000); await alive(); }
-            report(`解包卡住 ${Math.round((Date.now() - since) / 1000)} 秒，旧版一直没被打断：${await alive()}`);
+            report(`解包卡住 ${Math.round((Date.now() - since) / 1000)} 秒，旧版一直没被打断：${await alive(worked)}`);
             process.kill(pid, "SIGCONT");
           })().catch((error) => { console.error(error); process.exit(1); });
           void evaluate("window.directorDeskUpdates.install()").then((answer) => console.log(`点更新的回答：${JSON.stringify(answer)?.slice(0, 200)}`)).catch(() => {});
