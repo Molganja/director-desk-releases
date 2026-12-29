@@ -182,7 +182,16 @@ jobs:
               if (!installing && String(now).startsWith("installing")) installing = Date.now();
             }
             if (installedVersion() === target && starts() > before) break;
-            if (starts() > before && installedVersion() === from) throw new Error(`${seconds} 秒：没换成，重开的还是 ${from}`);
+            if (starts() > before && installedVersion() === from) {
+              // 退回旧版了：再看一分半，分清是系统还在换，还是真的没换；并把两边的日志留下
+              console.log(`${seconds} 秒：重开的还是 ${from}`);
+              for (let more = 0; more < 90 && installedVersion() === from; more += 1) await wait(1000);
+              console.log(`再等之后装着的是 ${installedVersion()}`);
+              console.log(fs.readFileSync(log, "utf8").split("\n").filter((line) => !line.includes("[队列]")).slice(-25).join("\n"));
+              const shipit = path.join(os.homedir(), "Library", "Caches", "com.directordesk.app.ShipIt", "ShipIt_stderr.log");
+              console.log(fs.existsSync(shipit) ? `ShipIt：\n${fs.readFileSync(shipit, "utf8").slice(-3000)}` : "ShipIt 没有日志");
+              throw new Error(`${seconds} 秒：没换成，重开的还是 ${from}`);
+            }
             if (seconds > 600) throw new Error(`十分钟没换好，装着的是 ${installedVersion() || "读不出"}`);
           }
           report(`已自己换成 ${target} 并重开，共 ${Math.round((Date.now() - began) / 1000)} 秒${installing ? `，其中安装 ${Math.round((Date.now() - installing) / 1000)} 秒` : ""}`);
