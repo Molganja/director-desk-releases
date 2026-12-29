@@ -189,6 +189,16 @@ jobs:
           await wait(5000);
           if (sql(`console.log(db.prepare("SELECT COUNT(*) c FROM bank_accounts WHERE name = '更新前的数据'").get().c)`) !== "1") throw new Error("更新后旧数据不见了");
           report("旧数据还在");
+          // 配音句尾裁剪要用这几个滤镜，拿新版自带的 ffmpeg 真跑一遍
+          const ffmpeg = fs.readdirSync(resources, { recursive: true }).map(String).find((name) => path.basename(name) === (windows ? "ffmpeg.exe" : "ffmpeg") && fs.statSync(path.join(resources, name)).isFile());
+          if (!ffmpeg) throw new Error("新版里没找到 ffmpeg");
+          const tone = Buffer.alloc(48000);
+          for (let i = 0; i < 24000; i += 1) tone.writeInt16LE(Math.round(8000 * Math.sin(i / 10)), i * 2);
+          const cut = spawnSync(path.join(resources, ffmpeg), ["-v", "error", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0", "-af", "atrim=0:0.5,asetpts=PTS-STARTPTS,afade=t=out:st=0.4:d=0.1", "-f", "s16le", "pipe:1"], { input: tone });
+          if (cut.status !== 0 || cut.stdout.length !== 24000) throw new Error(`atrim、afade 跑不通：${cut.error || cut.stderr} 输出 ${cut.stdout?.length} 字节`);
+          const peak = (from, to) => { let top = 0; for (let i = from; i < to; i += 2) top = Math.max(top, Math.abs(cut.stdout.readInt16LE(i))); return top; };
+          if (peak(0, 4800) < 7000 || peak(23800, 24000) > 800) throw new Error("afade 没有把句尾压下去");
+          report("新版自带的 ffmpeg 有 atrim、afade，裁剪和淡出都对");
           if (!windows) {
             const check = spawnSync("codesign", ["--verify", "--deep", "--strict", "/Applications/编导工作台.app"], { encoding: "utf8" });
             if (check.status !== 0) throw new Error(`更新后签名不完整：${check.stderr.slice(0, 200)}`);
