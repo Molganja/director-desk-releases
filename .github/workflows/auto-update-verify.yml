@@ -17,10 +17,15 @@ on:
         required: true
         type: choice
         options: [windows-2025, macos-15, macos-15-intel]
-      stretch:
-        description: 对照用：把旧版等安装器接管的 15 秒放长到 120 秒（只为找原因，不算真实结果）
-        type: boolean
-        default: false
+      scenario:
+        description: normal 照实点；stretch 把旧版 15 秒放长（找原因用）；slow 解包时卡住 150 秒；fail 解包中途弄断，再点一次
+        type: choice
+        options: [normal, stretch, slow, fail]
+        default: normal
+      updater:
+        description: 可选。要试的 updater.js（gzip 后 base64），启动时替换旧版里的那份，包和签名不动。只用于 Mac
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -39,7 +44,8 @@ jobs:
       FROM_TAG: ${{ inputs.from_tag }}
       TO_VERSION: ${{ inputs.to_version }}
       MACHINE: ${{ inputs.machine }}
-      STRETCH: ${{ inputs.stretch }}
+      SCENARIO: ${{ inputs.scenario }}
+      UPDATER: ${{ inputs.updater }}
       ROOT_SHA256: 012dc292c9b6f735dd938a0c05bd8008995c50fa29a50f50d7a8c0a049bc3c0f
     steps:
       - name: 下载旧版安装包
@@ -145,9 +151,11 @@ jobs:
           const starts = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("主窗口已加载").length - 1 : 0);
 
           if (installedVersion() !== from) throw new Error(`装上的不是 ${from}：${installedVersion()}`);
-          const stretch = process.env.STRETCH === "true";
-          spawn(exe, ["--remote-debugging-port=9333", ...(stretch ? ["--inspect-brk=9444"] : [])], { stdio: "ignore", detached: true }).unref();
-          if (stretch) {
+          const scenario = process.env.SCENARIO;
+          const debug = scenario !== "normal" || Boolean(process.env.UPDATER);
+          spawn(exe, ["--remote-debugging-port=9333", ...(debug ? ["--inspect-brk=9444"] : [])], { stdio: "ignore", detached: true }).unref();
+          let inspect = async () => undefined;
+          if (debug) {
             // 程序停在第一行等着：软件启动时就会记住计时器，晚了改不到
             let list;
             for (let turn = 0; !list?.length; turn += 1) { if (turn > 60) throw new Error("调试口没开"); await wait(500); list = await fetch("http://127.0.0.1:9444/json").then((r) => r.json()).catch(() => null); }
@@ -157,19 +165,45 @@ jobs:
             const waiting = new Map();
             let paused;
             const stopped = new Promise((resolve) => { paused = resolve; });
-            main.onmessage = (event) => { const message = JSON.parse(event.data); waiting.get(message.id)?.(message); if (message.method === "Debugger.paused") paused(); };
+            main.onmessage = (event) => { const message = JSON.parse(event.data); waiting.get(message.id)?.(message); if (message.method === "Debugger.paused") paused(message.params.callFrames[0].callFrameId); };
             const send = (method, params = {}) => new Promise((resolve) => { id += 1; waiting.set(id, resolve); main.send(JSON.stringify({ id, method, params })); });
-            await send("Runtime.enable"); await send("Debugger.enable"); await send("Runtime.runIfWaitingForDebugger"); await stopped;
-            const answer = await send("Runtime.evaluate", { returnByValue: true, expression: "(() => { const real = globalThis.setTimeout; const slow = (run, ms, ...rest) => real(run, ms === 15000 ? 120000 : ms, ...rest); Object.defineProperties(slow, Object.getOwnPropertyDescriptors(real)); globalThis.setTimeout = slow; return 'ok'; })()" });
-            if (answer.result?.result?.value !== "ok") throw new Error("没能放长等待时间");
+            await send("Runtime.enable"); await send("Debugger.enable"); await send("Runtime.runIfWaitingForDebugger");
+            const prepare = (updater, stretch) => {
+              // 弹窗在云端没人点：记下来，一律按“以后再说 / 知道了”关掉
+              globalThis.shown = [];
+              require("electron").dialog.showMessageBox = async (...args) => { const box = args.at(-1); globalThis.shown.push([box.message, box.detail].join(" ")); return { response: box.buttons?.length > 1 ? 1 : 0 }; };
+              if (updater) {
+                const { Module } = require("node:module");
+                const compile = Module.prototype._compile;
+                Module.prototype._compile = function (source, file, ...rest) {
+                  const mine = file.endsWith("app.asar/updater.js");
+                  if (mine) globalThis.replaced = true;
+                  return compile.call(this, mine ? require("node:zlib").gunzipSync(Buffer.from(updater, "base64")).toString("utf8") : source, file, ...rest);
+                };
+              }
+              if (stretch) {
+                const real = globalThis.setTimeout;
+                const slow = (run, ms, ...rest) => real(run, ms === 15000 ? 120000 : ms, ...rest);
+                Object.defineProperties(slow, Object.getOwnPropertyDescriptors(real));
+                globalThis.setTimeout = slow;
+              }
+              return "ok";
+            };
+            const frame = await stopped;
+            const answer = await send("Debugger.evaluateOnCallFrame", { callFrameId: frame, returnByValue: true, expression: `(${prepare})(${JSON.stringify(process.env.UPDATER)}, ${scenario === "stretch"})` });
+            if (answer.result?.result?.value !== "ok") throw new Error(`启动前没改成：${JSON.stringify(answer).slice(0, 400)}`);
             await send("Debugger.resume");
             await send("Debugger.disable");
-            main.close();
-            report("对照：等安装器接管的时间放长到 120 秒");
+            inspect = async (expression) => (await send("Runtime.evaluate", { expression, returnByValue: true })).result?.result?.value;
+            if (scenario === "stretch") report("对照：等安装器接管的时间放长到 120 秒");
           }
           for (let second = 0; starts() < 1; second += 1) { if (second > 180) throw new Error("旧版没有启动完成"); await wait(1000); }
           await wait(3000);
           sql(`db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES ('更新前的数据', 1, 1)")`);
+          if (process.env.UPDATER) {
+            if (await inspect("globalThis.replaced") !== true) throw new Error("没换上要试的 updater.js");
+            report("用的是要试的 updater.js，包和签名没动");
+          }
           const page = (await (await fetch("http://127.0.0.1:9333/json")).json()).find((item) => item.type === "page" && item.url.includes("127.0.0.1"));
           const socket = new WebSocket(page.webSocketDebuggerUrl);
           await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
@@ -194,8 +228,46 @@ jobs:
           if (status.available_version !== target) throw new Error(`没查到 ${target}：${JSON.stringify(status).slice(0, 300)}`);
           report(`${from} 查到新版 ${target}`);
           const before = starts();
+          // 系统组件用 ditto 解包：等它出现，卡住它或者弄断它
+          const unpacker = async () => {
+            for (let turn = 0; turn < 1200; turn += 1) {
+              const pid = Number(spawnSync("pgrep", ["-x", "ditto"], { encoding: "utf8" }).stdout.trim().split("\n")[0]);
+              if (pid) return pid;
+              await wait(50);
+            }
+            throw new Error("没等到系统组件解包");
+          };
+          // 软件还在正常用：没重开、页面服务有回应、版本没变
+          const alive = async () => {
+            const url = await evaluate("location.origin");
+            const served = await fetch(`${url}/desktop/settings`).then((r) => r.status, () => 0);
+            const workers = spawnSync("pgrep", ["-f", "Contents/Resources/runtime/node/bin/node"], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean).length;
+            if (starts() !== before || installedVersion() !== from || served !== 200 || !workers) throw new Error(`旧版不在正常用：重开 ${starts() - before} 次，装着 ${installedVersion()}，页面 ${served}，后台进程 ${workers}`);
+            return `页面 ${served}，后台进程 ${workers} 个`;
+          };
+          if (scenario === "fail") {
+            const result = evaluate("window.directorDeskUpdates.install().then((r) => r.code + ' ' + r.message)");
+            process.kill(await unpacker(), "SIGKILL");
+            report(`解包被弄断，点更新的回答：${await result}`);
+            await wait(3000);
+            const after = await evaluate("window.directorDeskUpdates.getStatus().then((s) => s.state + ' ' + s.message)");
+            if (!String(after).startsWith("install_failed")) throw new Error(`失败后的状态不对：${after}`);
+            report(`界面状态：${after}`);
+            report(`弹窗：${await inspect("globalThis.shown.at(-1)")}`);
+            // 旧做法在这时候已经停了后台；多看 70 秒，确认没有自己重开
+            await wait(70_000);
+            report(`没装上以后旧版照常用：${await alive()}`);
+          }
           const began = Date.now();
           // 点下去软件会自己退出，不等它回话
+          if (scenario === "slow") void (async () => {
+            const pid = await unpacker();
+            process.kill(pid, "SIGSTOP");
+            const since = Date.now();
+            for (let turn = 0; turn < 15; turn += 1) { await wait(10_000); await alive(); }
+            report(`解包卡住 ${Math.round((Date.now() - since) / 1000)} 秒，旧版一直没被打断：${await alive()}`);
+            process.kill(pid, "SIGCONT");
+          })().catch((error) => { console.error(error); process.exit(1); });
           void evaluate("window.directorDeskUpdates.install()").then((answer) => console.log(`点更新的回答：${JSON.stringify(answer)?.slice(0, 200)}`)).catch(() => {});
           let last = "";
           let installing = 0;
