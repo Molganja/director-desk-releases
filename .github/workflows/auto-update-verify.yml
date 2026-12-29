@@ -155,6 +155,8 @@ jobs:
           const debug = scenario !== "normal" || Boolean(process.env.UPDATER);
           spawn(exe, ["--remote-debugging-port=9333", ...(debug ? ["--inspect-brk=9444"] : [])], { stdio: "ignore", detached: true }).unref();
           let inspect = async () => undefined;
+          // 程序退出时会等调试器断开，所以点安装之前一定要断
+          let detach = () => {};
           if (debug) {
             // 程序停在第一行等着：软件启动时就会记住计时器，晚了改不到
             let list;
@@ -194,6 +196,7 @@ jobs:
             if (answer.result?.result?.value !== "ok") throw new Error(`启动前没改成：${JSON.stringify(answer).slice(0, 400)}`);
             await send("Debugger.resume");
             await send("Debugger.disable");
+            detach = () => main.close();
             inspect = async (expression) => (await send("Runtime.evaluate", { expression, returnByValue: true })).result?.result?.value;
             if (scenario === "stretch") report("对照：等安装器接管的时间放长到 120 秒");
           }
@@ -204,6 +207,7 @@ jobs:
             if (await inspect("globalThis.replaced") !== true) throw new Error("没换上要试的 updater.js");
             report("用的是要试的 updater.js，包和签名没动");
           }
+          if (scenario !== "fail") detach();
           const page = (await (await fetch("http://127.0.0.1:9333/json")).json()).find((item) => item.type === "page" && item.url.includes("127.0.0.1"));
           const socket = new WebSocket(page.webSocketDebuggerUrl);
           await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
@@ -254,6 +258,7 @@ jobs:
             if (!String(after).startsWith("install_failed")) throw new Error(`失败后的状态不对：${after}`);
             report(`界面状态：${after}`);
             report(`弹窗：${await inspect("globalThis.shown.at(-1)")}`);
+            detach();
             const worked = jobs();
             // 旧做法在这时候已经停了后台；多看 70 秒，确认没有自己重开
             await wait(70_000);
@@ -271,6 +276,15 @@ jobs:
             process.kill(pid, "SIGCONT");
           })().catch((error) => { console.error(error); process.exit(1); });
           void evaluate("window.directorDeskUpdates.install()").then((answer) => console.log(`点更新的回答：${JSON.stringify(answer)?.slice(0, 200)}`)).catch(() => {});
+          // 没换成时把两边的日志和还在的进程留下
+          const evidence = () => {
+            console.log(`装着的是 ${installedVersion()}`);
+            console.log(fs.readFileSync(log, "utf8").split("\n").filter((line) => line.trim() && !line.includes("[队列]")).slice(-25).join("\n"));
+            if (windows) return;
+            const shipit = path.join(os.homedir(), "Library", "Caches", "com.directordesk.app.ShipIt", "ShipIt_stderr.log");
+            console.log(fs.existsSync(shipit) ? `ShipIt：\n${fs.readFileSync(shipit, "utf8").slice(-3000)}` : "ShipIt 没有日志");
+            console.log(spawnSync("ps", ["-axo", "pid,ppid,etime,state,comm"], { encoding: "utf8" }).stdout.split("\n").filter((line) => /编导工作台|ShipIt|ditto/u.test(line)).join("\n"));
+          };
           let last = "";
           let installing = 0;
           for (;;) {
@@ -283,16 +297,14 @@ jobs:
             }
             if (installedVersion() === target && starts() > before) break;
             if (starts() > before && installedVersion() === from) {
-              // 退回旧版了：再看一分半，分清是系统还在换，还是真的没换；并把两边的日志留下
+              // 退回旧版了：再看一分半，分清是系统还在换，还是真的没换
               console.log(`${seconds} 秒：重开的还是 ${from}`);
               for (let more = 0; more < 90 && installedVersion() === from; more += 1) await wait(1000);
-              console.log(`再等之后装着的是 ${installedVersion()}`);
-              console.log(fs.readFileSync(log, "utf8").split("\n").filter((line) => !line.includes("[队列]")).slice(-25).join("\n"));
-              const shipit = path.join(os.homedir(), "Library", "Caches", "com.directordesk.app.ShipIt", "ShipIt_stderr.log");
-              console.log(fs.existsSync(shipit) ? `ShipIt：\n${fs.readFileSync(shipit, "utf8").slice(-3000)}` : "ShipIt 没有日志");
+              evidence();
               throw new Error(`${seconds} 秒：没换成，重开的还是 ${from}`);
             }
-            if (seconds > 600) throw new Error(`十分钟没换好，装着的是 ${installedVersion() || "读不出"}`);
+            if (seconds > (scenario === "slow" ? 480 : 300)) evidence();
+            if (seconds > (scenario === "slow" ? 480 : 300)) throw new Error(`${seconds} 秒还没换好，装着的是 ${installedVersion() || "读不出"}`);
           }
           report(`已自己换成 ${target} 并重开，共 ${Math.round((Date.now() - began) / 1000)} 秒${installing ? `，其中安装 ${Math.round((Date.now() - installing) / 1000)} 秒` : ""}`);
           await wait(5000);
