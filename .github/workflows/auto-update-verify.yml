@@ -146,19 +146,30 @@ jobs:
 
           if (installedVersion() !== from) throw new Error(`装上的不是 ${from}：${installedVersion()}`);
           const stretch = process.env.STRETCH === "true";
-          spawn(exe, ["--remote-debugging-port=9333", ...(stretch ? ["--inspect=9444"] : [])], { stdio: "ignore", detached: true }).unref();
-          for (let second = 0; starts() < 1; second += 1) { if (second > 180) throw new Error("旧版没有启动完成"); await wait(1000); }
-          await wait(3000);
-          sql(`db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES ('更新前的数据', 1, 1)")`);
+          spawn(exe, ["--remote-debugging-port=9333", ...(stretch ? ["--inspect-brk=9444"] : [])], { stdio: "ignore", detached: true }).unref();
           if (stretch) {
-            const main = new WebSocket((await (await fetch("http://127.0.0.1:9444/json")).json())[0].webSocketDebuggerUrl);
+            // 程序停在第一行等着：软件启动时就会记住计时器，晚了改不到
+            let list;
+            for (let turn = 0; !list?.length; turn += 1) { if (turn > 60) throw new Error("调试口没开"); await wait(500); list = await fetch("http://127.0.0.1:9444/json").then((r) => r.json()).catch(() => null); }
+            const main = new WebSocket(list[0].webSocketDebuggerUrl);
             await new Promise((resolve, reject) => { main.onopen = resolve; main.onerror = reject; });
-            const answer = new Promise((resolve) => { main.onmessage = (event) => resolve(event.data); });
-            main.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { returnByValue: true, expression: "(() => { const real = globalThis.setTimeout; globalThis.setTimeout = (run, ms, ...rest) => real(run, ms === 15000 ? 120000 : ms, ...rest); return 'ok'; })()" } }));
-            if (!(await answer).includes('"ok"')) throw new Error("没能放长等待时间");
+            let id = 0;
+            const waiting = new Map();
+            let paused;
+            const stopped = new Promise((resolve) => { paused = resolve; });
+            main.onmessage = (event) => { const message = JSON.parse(event.data); waiting.get(message.id)?.(message); if (message.method === "Debugger.paused") paused(); };
+            const send = (method, params = {}) => new Promise((resolve) => { id += 1; waiting.set(id, resolve); main.send(JSON.stringify({ id, method, params })); });
+            await send("Runtime.enable"); await send("Debugger.enable"); await send("Runtime.runIfWaitingForDebugger"); await stopped;
+            const answer = await send("Runtime.evaluate", { returnByValue: true, expression: "(() => { const real = globalThis.setTimeout; const slow = (run, ms, ...rest) => real(run, ms === 15000 ? 120000 : ms, ...rest); Object.defineProperties(slow, Object.getOwnPropertyDescriptors(real)); globalThis.setTimeout = slow; return 'ok'; })()" });
+            if (answer.result?.result?.value !== "ok") throw new Error("没能放长等待时间");
+            await send("Debugger.resume");
+            await send("Debugger.disable");
             main.close();
             report("对照：等安装器接管的时间放长到 120 秒");
           }
+          for (let second = 0; starts() < 1; second += 1) { if (second > 180) throw new Error("旧版没有启动完成"); await wait(1000); }
+          await wait(3000);
+          sql(`db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES ('更新前的数据', 1, 1)")`);
           const page = (await (await fetch("http://127.0.0.1:9333/json")).json()).find((item) => item.type === "page" && item.url.includes("127.0.0.1"));
           const socket = new WebSocket(page.webSocketDebuggerUrl);
           await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
