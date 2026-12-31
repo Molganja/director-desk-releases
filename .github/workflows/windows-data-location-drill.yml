@@ -14,7 +14,7 @@ on:
       cases:
         description: 只跑哪几种（JSON 数组），默认全跑
         required: false
-        default: '["对照-旧版自己覆盖","静默更新","手动覆盖","选在更里面","文件被占用","手动卸载","查不了就停","同事现状"]'
+        default: '["对照-旧版自己覆盖","静默更新","手动覆盖","选在更里面","文件被占用","手动卸载","查不了就停","同事现状","Node异常退出","没有Node但数据在外面"]'
         type: string
 
 permissions: {}
@@ -118,7 +118,7 @@ jobs:
           Close-App
 
           # 造出同事那台的样子：数据整个在安装文件夹里，记录也指着那里，外面留着换位置之前的那份
-          $inside = if ($env:CASE -in '选在更里面', '查不了就停') { "$install\我的数据\编导\DirectorDesk" } else { "$install\DirectorDesk" }
+          $inside = if ($env:CASE -in '选在更里面', '查不了就停', 'Node异常退出') { "$install\我的数据\编导\DirectorDesk" } else { "$install\DirectorDesk" }
           New-Item -ItemType Directory -Force (Split-Path $inside) | Out-Null
           Copy-Item $default $inside -Recurse
           $seed = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[2]);for(let i=0;i<7;i++)db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES (''演练"+i+"'', 1, 1)");db.close()'
@@ -141,6 +141,19 @@ jobs:
             '选在更里面' { $process = Setup 'new.exe' @('--updated', '/S', '--force-run') }
             '手动覆盖' { $process = Setup 'new.exe' @('/S', "/D=$install") }
             '手动卸载' { $process = Setup 'new.exe' @('/S', "/D=$install") }
+            'Node异常退出' {
+              # 换成一个能跑、但退出码不是脚本约定那几个的程序
+              Rename-Item $node 'node.exe.bak'; Copy-Item "$env:SystemRoot\System32\findstr.exe" $node
+              $process = Setup 'new.exe' @('--updated', '/S', '--force-run') 60
+            }
+            '没有Node但数据在外面' {
+              # 正常的人碰上 Node 坏了：安装文件夹里没有别的东西，不能拦着不让装
+              $record = Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json; $record.data_dir = 'C:\外面\DirectorDesk'
+              New-Item -ItemType Directory -Force 'C:\外面' | Out-Null; Move-Item $inside $record.data_dir
+              $record | ConvertTo-Json | Set-Content $state -Encoding utf8NoBOM
+              Rename-Item $node 'node.exe.bak'
+              $process = Setup 'new.exe' @('--updated', '/S', '--force-run')
+            }
             '查不了就停' {
               Rename-Item $node 'node.exe.bak'
               $process = Setup 'new.exe' @('--updated', '/S', '--force-run') 60
@@ -162,14 +175,15 @@ jobs:
             exit 0
           }
 
-          if ($env:CASE -in '文件被占用', '查不了就停') {
+          if ($env:CASE -in '文件被占用', '查不了就停', 'Node异常退出') {
             # 静默安装也要把原因弹出来，停在那里等人；点「取消」以后旧版原样重新打开
             if ($process.HasExited) { throw "没有停下来等人：退出码 $($process.ExitCode)" }
             if ($hold) { $hold.Close() }
             Press-Button { param($id) $id -eq $process.Id } '取消|Cancel'
             if (-not $process.WaitForExit(30000)) { throw '点了取消没退出' }
             if ($process.ExitCode -ne 3) { throw "退出码应该是 3：$($process.ExitCode)" }
-            if ($env:CASE -eq '查不了就停') { Rename-Item "$node.bak" 'node.exe' }
+            if ($env:CASE -eq 'Node异常退出') { Remove-Item $node }
+            if ($env:CASE -in '查不了就停', 'Node异常退出') { Rename-Item "$node.bak" 'node.exe' }
             Start-Sleep 25; Close-App
             if ((Get-Content $state -Raw | ConvertFrom-Json).data_dir -ne $inside) { throw '停住了却改了记录' }
             $after = Rows $inside
@@ -191,6 +205,17 @@ jobs:
             if ((Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir -ne $default) { throw '没换到上一个位置' }
             Say "点「用上一个位置的数据打开」以后进了主窗口：$(Rows $default)"
             exit 0
+          }
+          if ($env:CASE -eq '静默更新') {
+            # 更新后自动打开的这一次要弹更新说明；点过再开不弹
+            Press-Button { param($id) (Get-Process -Id $id -ErrorAction SilentlyContinue).Path -like "$install\*" } '^知道了$' 90
+            Start-Sleep 3; Close-App
+            $now = (Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir
+            if (-not (Open-App $now)) { throw '看过说明以后打不开' }
+            $again = $false
+            try { Press-Button { param($id) (Get-Process -Id $id -ErrorAction SilentlyContinue).Path -like "$install\*" } '^知道了$' 15; $again = $true } catch { }
+            if ($again) { throw '点过知道了，再开又弹了' }
+            Say '更新说明弹了一次，再开没有弹'
           }
           Start-Sleep 20; Close-App
           $now = (Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir
@@ -215,6 +240,7 @@ jobs:
             "卸载程序 $uninstaller 结束 $ended 退出码 $(if ($ended) { $process.ExitCode })；安装文件夹剩 $(@(Get-ChildItem $install -Recurse -File -ErrorAction SilentlyContinue).Count) 个文件；数据还在原处 $(Test-Path "$inside\jixiao.db")"
             Get-Content "$env:APPDATA\DirectorDeskState\protect-data.log" -Encoding utf8 -ErrorAction SilentlyContinue | ForEach-Object { "搬运记录 $_" }
             if (-not $ended) { throw '卸载三分钟没结束' }
+            if ($process.ExitCode -ne 0) { throw "卸载程序退出码 $($process.ExitCode)" }
             $now = (Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir
             if ($now.StartsWith("$install\", 'CurrentCultureIgnoreCase')) { throw "卸载前没有搬：$now" }
             $after = Rows $now
