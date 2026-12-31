@@ -102,7 +102,7 @@ jobs:
               }
               Start-Sleep 1
             }
-            throw "没等到带“$pattern”按钮的弹窗"
+            throw "没等到带「$pattern」按钮的弹窗"
           }
           function Rows($data) {
             $script = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[2],{readOnly:true});console.log(["bank_accounts","bank_inspirations"].map((t)=>t+" "+db.prepare("SELECT COUNT(*) c FROM "+t).get().c).join("，")+"，完整性 "+Object.values(db.prepare("PRAGMA integrity_check").get())[0])'
@@ -163,7 +163,7 @@ jobs:
           }
 
           if ($env:CASE -in '文件被占用', '查不了就停') {
-            # 静默安装也要把原因弹出来，停在那里等人；点“取消”以后旧版原样重新打开
+            # 静默安装也要把原因弹出来，停在那里等人；点「取消」以后旧版原样重新打开
             if ($process.HasExited) { throw "没有停下来等人：退出码 $($process.ExitCode)" }
             if ($hold) { $hold.Close() }
             Press-Button { param($id) $id -eq $process.Id } '取消|Cancel'
@@ -189,7 +189,7 @@ jobs:
             if ($i -ge 120) { throw '点了按钮没进主窗口' }
             Close-App
             if ((Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir -ne $default) { throw '没换到上一个位置' }
-            Say "点“用上一个位置的数据打开”以后进了主窗口：$(Rows $default)"
+            Say "点「用上一个位置的数据打开」以后进了主窗口：$(Rows $default)"
             exit 0
           }
           Start-Sleep 20; Close-App
