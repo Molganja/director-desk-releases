@@ -14,7 +14,7 @@ on:
       cases:
         description: 只跑哪几种（JSON 数组），默认全跑
         required: false
-        default: '["对照-旧版自己覆盖","静默更新","手动覆盖","选在更里面","文件被占用","手动卸载"]'
+        default: '["对照-旧版自己覆盖","静默更新","手动覆盖","选在更里面","文件被占用","手动卸载","查不了就停","同事现状"]'
         type: string
 
 permissions: {}
@@ -84,6 +84,26 @@ jobs:
             return $false
           }
           $node = "$install\resources\runtime\node\node.exe"
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          Add-Type -Name W -Namespace N -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);'
+          # 找到弹窗，记下上面的字，点指定的按钮
+          function Press-Button([scriptblock]$belongs, $pattern, $seconds = 60) {
+            for ($i = 0; $i -lt $seconds; $i++) {
+              foreach ($window in [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition)) {
+                if (-not (& $belongs $window.Current.ProcessId)) { continue }
+                $parts = @($window.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition))
+                $button = $parts | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.Name -match $pattern } | Select-Object -First 1
+                if (-not $button) { continue }
+                Say "弹窗：$(($parts | ForEach-Object { $_.Current.Name }) -join ' ' -replace '\s+', ' ')"
+                $invoke = $null
+                if ($button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) { $invoke.Invoke() }
+                else { [void][N.W]::PostMessage([IntPtr]$button.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) }
+                return
+              }
+              Start-Sleep 1
+            }
+            throw "没等到带“$pattern”按钮的弹窗"
+          }
           function Rows($data) {
             $script = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[2],{readOnly:true});console.log(["bank_accounts","bank_inspirations"].map((t)=>t+" "+db.prepare("SELECT COUNT(*) c FROM "+t).get().c).join("，")+"，完整性 "+Object.values(db.prepare("PRAGMA integrity_check").get())[0])'
             Set-Content rows.cjs $script -Encoding utf8
@@ -98,7 +118,7 @@ jobs:
           Close-App
 
           # 造出同事那台的样子：数据整个在安装文件夹里，记录也指着那里，外面留着换位置之前的那份
-          $inside = if ($env:CASE -eq '选在更里面') { "$install\我的数据\编导\DirectorDesk" } else { "$install\DirectorDesk" }
+          $inside = if ($env:CASE -in '选在更里面', '查不了就停') { "$install\我的数据\编导\DirectorDesk" } else { "$install\DirectorDesk" }
           New-Item -ItemType Directory -Force (Split-Path $inside) | Out-Null
           Copy-Item $default $inside -Recurse
           $seed = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[2]);for(let i=0;i<7;i++)db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES (''演练"+i+"'', 1, 1)");db.close()'
@@ -121,6 +141,14 @@ jobs:
             '选在更里面' { $process = Setup 'new.exe' @('--updated', '/S', '--force-run') }
             '手动覆盖' { $process = Setup 'new.exe' @('/S', "/D=$install") }
             '手动卸载' { $process = Setup 'new.exe' @('/S', "/D=$install") }
+            '查不了就停' {
+              Rename-Item $node 'node.exe.bak'
+              $process = Setup 'new.exe' @('--updated', '/S', '--force-run') 60
+            }
+            '同事现状' {
+              Remove-Item $inside -Recurse -Force
+              $process = Setup 'new.exe' @('/S', "/D=$install")
+            }
             '文件被占用' {
               $hold = [System.IO.File]::Open("$inside\jixiao.db", 'Open', 'ReadWrite', 'None')
               $process = Setup 'new.exe' @('--updated', '/S', '--force-run') 60
@@ -134,19 +162,14 @@ jobs:
             exit 0
           }
 
-          if ($env:CASE -eq '文件被占用') {
+          if ($env:CASE -in '文件被占用', '查不了就停') {
             # 静默安装也要把原因弹出来，停在那里等人；点“取消”以后旧版原样重新打开
             if ($process.HasExited) { throw "没有停下来等人：退出码 $($process.ExitCode)" }
-            Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-            $window = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $process.Id))
-            $parts = $window.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)
-            Say "弹窗：$(($parts | ForEach-Object { $_.Current.Name }) -join ' ' -replace '\s+', ' ')"
-            $hold.Close()
-            $cancel = $parts | Where-Object { $_.Current.ClassName -eq 'Button' -and $_.Current.AutomationId -eq '2' } | Select-Object -First 1
-            Add-Type -Name W -Namespace N -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);'
-            [void][N.W]::PostMessage([IntPtr]$cancel.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+            if ($hold) { $hold.Close() }
+            Press-Button { param($id) $id -eq $process.Id } '取消|Cancel'
             if (-not $process.WaitForExit(30000)) { throw '点了取消没退出' }
             if ($process.ExitCode -ne 3) { throw "退出码应该是 3：$($process.ExitCode)" }
+            if ($env:CASE -eq '查不了就停') { Rename-Item "$node.bak" 'node.exe' }
             Start-Sleep 25; Close-App
             if ((Get-Content $state -Raw | ConvertFrom-Json).data_dir -ne $inside) { throw '停住了却改了记录' }
             $after = Rows $inside
@@ -157,6 +180,18 @@ jobs:
           }
 
           if ($process.ExitCode -ne 0) { Get-Content "$env:APPDATA\DirectorDeskState\protect-data.log" -ErrorAction SilentlyContinue; throw "新版没装上：$($process.ExitCode)" }
+          if ($env:CASE -eq '同事现状') {
+            if ((Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir -ne $inside) { throw '装的时候不该改记录' }
+            $log = "$default\logs\desktop.log"; if (Test-Path $log) { Clear-Content $log }
+            Start-Process (Get-ChildItem $install -Filter '*.exe' | Where-Object { $_.Name -notmatch 'ninstall' } | Select-Object -First 1).FullName
+            Press-Button { param($id) (Get-Process -Id $id -ErrorAction SilentlyContinue).Path -like "$install\*" } '^用上一个位置的数据打开'
+            for ($i = 0; $i -lt 120 -and -not ((Get-Content $log -Raw -Encoding utf8 -ErrorAction SilentlyContinue) -match '主窗口已加载'); $i++) { Start-Sleep 1 }
+            if ($i -ge 120) { throw '点了按钮没进主窗口' }
+            Close-App
+            if ((Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir -ne $default) { throw '没换到上一个位置' }
+            Say "点“用上一个位置的数据打开”以后进了主窗口：$(Rows $default)"
+            exit 0
+          }
           Start-Sleep 20; Close-App
           $now = (Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir
           if ($now.StartsWith("$install\", 'CurrentCultureIgnoreCase')) { throw "数据还在安装文件夹里：$now" }
