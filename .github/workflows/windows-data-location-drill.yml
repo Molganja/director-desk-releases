@@ -11,6 +11,11 @@ on:
         description: 要试的新版（草稿也行），例如 v1.0.2-private.37
         required: true
         type: string
+      cases:
+        description: 只跑哪几种（JSON 数组），默认全跑
+        required: false
+        default: '["对照-旧版自己覆盖","静默更新","手动覆盖","选在更里面","文件被占用","手动卸载"]'
+        type: string
 
 permissions: {}
 
@@ -22,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [对照-旧版自己覆盖, 静默更新, 手动覆盖, 选在更里面, 文件被占用, 手动卸载]
+        case: ${{ fromJSON(inputs.cases) }}
     # 只有带写权限的令牌才看得到草稿；令牌只给下载那一步
     permissions:
       contents: write
@@ -138,7 +143,8 @@ jobs:
             Say "弹窗：$(($parts | ForEach-Object { $_.Current.Name }) -join ' ' -replace '\s+', ' ')"
             $hold.Close()
             $cancel = $parts | Where-Object { $_.Current.ClassName -eq 'Button' -and $_.Current.AutomationId -eq '2' } | Select-Object -First 1
-            $cancel.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            Add-Type -Name W -Namespace N -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);'
+            [void][N.W]::PostMessage([IntPtr]$cancel.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
             if (-not $process.WaitForExit(30000)) { throw '点了取消没退出' }
             if ($process.ExitCode -ne 3) { throw "退出码应该是 3：$($process.ExitCode)" }
             Start-Sleep 25; Close-App
@@ -170,7 +176,10 @@ jobs:
             $record | ConvertTo-Json | Set-Content $state -Encoding utf8NoBOM
             $uninstaller = (Get-ChildItem $install -Filter 'Uninstall*.exe').FullName
             $process = Start-Process $uninstaller -ArgumentList '/S', "_?=$install" -PassThru; $null = $process.Handle
-            if (-not $process.WaitForExit(180000)) { throw '卸载三分钟没结束' }
+            $ended = $process.WaitForExit(180000)
+            "卸载程序 $uninstaller 结束 $ended 退出码 $(if ($ended) { $process.ExitCode })；安装文件夹剩 $(@(Get-ChildItem $install -Recurse -File -ErrorAction SilentlyContinue).Count) 个文件；数据还在原处 $(Test-Path "$inside\jixiao.db")"
+            Get-Content "$env:APPDATA\DirectorDeskState\protect-data.log" -Encoding utf8 -ErrorAction SilentlyContinue | ForEach-Object { "搬运记录 $_" }
+            if (-not $ended) { throw '卸载三分钟没结束' }
             $now = (Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir
             if ($now.StartsWith("$install\", 'CurrentCultureIgnoreCase')) { throw "卸载前没有搬：$now" }
             $after = Rows $now
