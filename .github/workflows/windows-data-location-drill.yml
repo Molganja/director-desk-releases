@@ -1,0 +1,180 @@
+name: Windows 数据位置演练
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_tag:
+        description: 先装的旧版，例如 v1.0.2-private.36
+        required: true
+        type: string
+      to_tag:
+        description: 要试的新版（草稿也行），例如 v1.0.2-private.37
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  drill:
+    name: ${{ matrix.case }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [对照-旧版自己覆盖, 静默更新, 手动覆盖, 选在更里面, 文件被占用, 手动卸载]
+    # 只有带写权限的令牌才看得到草稿；令牌只给下载那一步
+    permissions:
+      contents: write
+    env:
+      CASE: ${{ matrix.case }}
+      FROM_TAG: ${{ inputs.from_tag }}
+      TO_TAG: ${{ inputs.to_tag }}
+    steps:
+      - name: 下载两个安装包
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for pair in "old $FROM_TAG" "new $TO_TAG"; do
+            read -r name tag <<< "$pair"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-private\.[0-9]+$ ]]
+            asset="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .assets[] | select(.name | endswith(\"-win-x64.exe\")) | .id")"
+            [[ "$asset" =~ ^[0-9]+$ ]] || { echo "没找到唯一的 $tag"; exit 1; }
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "$name.exe"
+          done
+
+      - name: 演练
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Say($text) { $text; "- $env:CASE：$text" >> $env:GITHUB_STEP_SUMMARY }
+          foreach ($name in 'old', 'new') {
+            $certificate = (Get-AuthenticodeSignature "$name.exe").SignerCertificate
+            if (-not $certificate) { "$name.exe 没有签名（试装包）"; continue }
+            foreach ($storeName in 'Root', 'TrustedPublisher') {
+              $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($storeName, 'LocalMachine')
+              $store.Open('ReadWrite'); $store.Add($certificate); $store.Close()
+            }
+          }
+          $install = 'C:\桌面软件\director-desk'
+          $state = "$env:APPDATA\DirectorDeskState\data-location.json"
+          function Setup($file, [string[]]$arguments, $seconds = 300) {
+            $process = Start-Process "$PWD\$file" -ArgumentList $arguments -PassThru
+            $null = $process.Handle
+            $null = $process.WaitForExit($seconds * 1000)
+            return $process
+          }
+          function Close-App {
+            Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($install, 'CurrentCultureIgnoreCase') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            Start-Sleep 3
+          }
+          # 真的打开软件，等主窗口加载完；日志在数据文件夹里
+          function Open-App($data) {
+            $log = "$data\logs\desktop.log"
+            if (Test-Path $log) { Clear-Content $log }
+            Start-Process (Get-ChildItem $install -Filter '*.exe' | Where-Object { $_.Name -notmatch 'ninstall' } | Select-Object -First 1).FullName
+            for ($i = 0; $i -lt 120; $i++) { if ((Test-Path $log) -and ((Get-Content $log -Raw -Encoding utf8) -match '主窗口已加载')) { return $true }; Start-Sleep 1 }
+            return $false
+          }
+          $node = "$install\resources\runtime\node\node.exe"
+          function Rows($data) {
+            $script = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[1],{readOnly:true});console.log(["bank_accounts","bank_inspirations"].map((t)=>t+" "+db.prepare("SELECT COUNT(*) c FROM "+t).get().c).join("，")+"，完整性 "+Object.values(db.prepare("PRAGMA integrity_check").get())[0])'
+            Set-Content rows.cjs $script -Encoding utf8
+            return (& $script:tool rows.cjs "$data\jixiao.db")
+          }
+
+          $process = Setup 'old.exe' @('/S', "/D=$install")
+          if ($process.ExitCode -ne 0) { throw "旧版没装上：$($process.ExitCode)" }
+          $script:tool = "$PWD\node-tool.exe"; Copy-Item $node $script:tool
+          $default = "$env:APPDATA\DirectorDesk"
+          if (-not (Open-App $default)) { throw '旧版没打开' }
+          Close-App
+
+          # 造出同事那台的样子：数据整个在安装文件夹里，记录也指着那里，外面留着换位置之前的那份
+          $inside = if ($env:CASE -eq '选在更里面') { "$install\我的数据\编导\DirectorDesk" } else { "$install\DirectorDesk" }
+          New-Item -ItemType Directory -Force (Split-Path $inside) | Out-Null
+          Copy-Item $default $inside -Recurse
+          $seed = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[1]);for(let i=0;i<7;i++)db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES (''演练"+i+"'', 1, 1)");db.close()'
+          Set-Content seed.cjs $seed -Encoding utf8
+          & $script:tool seed.cjs "$inside\jixiao.db"
+          if ($LASTEXITCODE -ne 0) { throw '放数据失败' }
+          New-Item -ItemType Directory -Force "$inside\uploads" | Out-Null
+          Set-Content "$inside\uploads\原片.mp4" '片子' -Encoding utf8
+          New-Item -ItemType Directory -Force (Split-Path $state) | Out-Null
+          @{ format = 'DirectorDesk/DataLocation'; version = 2; state = 'active'; data_dir = $inside; previous_data_dir = $default; updated_at = '2026-12-30T00:00:00.000Z' } | ConvertTo-Json | Set-Content $state -Encoding utf8NoBOM
+          if (-not (Open-App $inside)) { throw '数据放进安装文件夹以后，旧版打不开，样子没造对' }
+          Close-App
+          $before = Rows $inside
+          Say "更新前：$before"
+
+          $hold = $null
+          switch ($env:CASE) {
+            '对照-旧版自己覆盖' { $process = Setup 'old.exe' @('/S', '--updated', "/D=$install") }
+            '静默更新' { $process = Setup 'new.exe' @('--updated', '/S', '--force-run') }
+            '选在更里面' { $process = Setup 'new.exe' @('--updated', '/S', '--force-run') }
+            '手动覆盖' { $process = Setup 'new.exe' @('/S', "/D=$install") }
+            '手动卸载' { $process = Setup 'new.exe' @('/S', "/D=$install") }
+            '文件被占用' {
+              $hold = [System.IO.File]::Open("$inside\jixiao.db", 'Open', 'ReadWrite', 'None')
+              $process = Setup 'new.exe' @('--updated', '/S', '--force-run') 60
+            }
+          }
+
+          if ($env:CASE -eq '对照-旧版自己覆盖') {
+            $lost = -not (Test-Path "$inside\jixiao.db")
+            Say "旧版安装程序退出码 $($process.ExitCode)，数据$(if ($lost) { '没了（重现了同事那台的问题）' } else { '还在' })"
+            if (-not $lost) { throw '没重现出来，后面几种过了也说明不了问题' }
+            exit 0
+          }
+
+          if ($env:CASE -eq '文件被占用') {
+            # 静默安装也要把原因弹出来，停在那里等人；点“取消”以后旧版原样重新打开
+            if ($process.HasExited) { throw "没有停下来等人：退出码 $($process.ExitCode)" }
+            Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+            $window = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $process.Id))
+            $parts = $window.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)
+            Say "弹窗：$(($parts | ForEach-Object { $_.Current.Name }) -join ' ' -replace '\s+', ' ')"
+            $hold.Close()
+            $cancel = $parts | Where-Object { $_.Current.ClassName -eq 'Button' -and $_.Current.AutomationId -eq '2' } | Select-Object -First 1
+            $cancel.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            if (-not $process.WaitForExit(30000)) { throw '点了取消没退出' }
+            if ($process.ExitCode -ne 3) { throw "退出码应该是 3：$($process.ExitCode)" }
+            Start-Sleep 25; Close-App
+            if ((Get-Content $state -Raw | ConvertFrom-Json).data_dir -ne $inside) { throw '停住了却改了记录' }
+            $after = Rows $inside
+            if ($after -ne $before) { throw "数据变了：$after" }
+            if (-not (Open-App $inside)) { throw '停住以后旧版打不开' }
+            Close-App; Say "停住了，数据没动，旧版照常能开：$after"
+            exit 0
+          }
+
+          if ($process.ExitCode -ne 0) { Get-Content "$env:APPDATA\DirectorDeskState\protect-data.log" -ErrorAction SilentlyContinue; throw "新版没装上：$($process.ExitCode)" }
+          Start-Sleep 20; Close-App
+          $now = (Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir
+          if ($now.StartsWith("$install\", 'CurrentCultureIgnoreCase')) { throw "数据还在安装文件夹里：$now" }
+          $after = Rows $now
+          Say "更新后：$after，位置 $now"
+          if ($after -ne $before) { throw '数据条数变了' }
+          if ((Get-Content "$now\uploads\原片.mp4" -Raw -Encoding utf8).Trim() -ne '片子') { throw '原片没跟过来' }
+          if (Test-Path $inside) { throw '安装文件夹里还留着数据' }
+          if (-not (Open-App $now)) { throw '更新后打不开' }
+          Close-App
+          Say "新版能打开，读的是搬出来的数据"
+
+          if ($env:CASE -eq '手动卸载') {
+            # 数据又被放进安装文件夹，再从系统里卸载：也要先搬出来
+            Move-Item $now $inside
+            $record = Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json; $record.data_dir = $inside
+            $record | ConvertTo-Json | Set-Content $state -Encoding utf8NoBOM
+            $uninstaller = (Get-ChildItem $install -Filter 'Uninstall*.exe').FullName
+            $process = Start-Process $uninstaller -ArgumentList '/S', "_?=$install" -PassThru; $null = $process.Handle
+            if (-not $process.WaitForExit(180000)) { throw '卸载三分钟没结束' }
+            $now = (Get-Content $state -Raw -Encoding utf8 | ConvertFrom-Json).data_dir
+            if ($now.StartsWith("$install\", 'CurrentCultureIgnoreCase')) { throw "卸载前没有搬：$now" }
+            $after = Rows $now
+            if ($after -ne $before) { throw "卸载后数据变了：$after" }
+            Say "卸载后数据还在：$after"
+          }
+          exit 0
