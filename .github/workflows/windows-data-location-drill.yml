@@ -80,7 +80,7 @@ jobs:
           }
           $node = "$install\resources\runtime\node\node.exe"
           function Rows($data) {
-            $script = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[1],{readOnly:true});console.log(["bank_accounts","bank_inspirations"].map((t)=>t+" "+db.prepare("SELECT COUNT(*) c FROM "+t).get().c).join("，")+"，完整性 "+Object.values(db.prepare("PRAGMA integrity_check").get())[0])'
+            $script = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[2],{readOnly:true});console.log(["bank_accounts","bank_inspirations"].map((t)=>t+" "+db.prepare("SELECT COUNT(*) c FROM "+t).get().c).join("，")+"，完整性 "+Object.values(db.prepare("PRAGMA integrity_check").get())[0])'
             Set-Content rows.cjs $script -Encoding utf8
             return (& $script:tool rows.cjs "$data\jixiao.db")
           }
@@ -96,7 +96,7 @@ jobs:
           $inside = if ($env:CASE -eq '选在更里面') { "$install\我的数据\编导\DirectorDesk" } else { "$install\DirectorDesk" }
           New-Item -ItemType Directory -Force (Split-Path $inside) | Out-Null
           Copy-Item $default $inside -Recurse
-          $seed = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[1]);for(let i=0;i<7;i++)db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES (''演练"+i+"'', 1, 1)");db.close()'
+          $seed = 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[2]);for(let i=0;i<7;i++)db.exec("INSERT INTO bank_accounts (name, created_by, updated_by) VALUES (''演练"+i+"'', 1, 1)");db.close()'
           Set-Content seed.cjs $seed -Encoding utf8
           & $script:tool seed.cjs "$inside\jixiao.db"
           if ($LASTEXITCODE -ne 0) { throw '放数据失败' }
